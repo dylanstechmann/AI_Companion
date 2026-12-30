@@ -1,183 +1,75 @@
-﻿# AI Companion - Coding Standards and Conventions
+# AI Companion — Coding Standards and Conventions
 
-Give this file to any AI agent working on the project so they follow existing patterns.
+Conventions for contributors and coding agents working on this repository.
 
 ---
 
 ## General Rules
 
-1. DO NOT delete or modify existing comments/docstrings unless directly related to your change
-2. DO NOT refactor unrelated code while making changes
-3. DO NOT change the design system colors or fonts without explicit approval
-4. ALL new backend files must have module-level docstrings
-5. ALL new functions must have type hints
-6. ALL API responses should use Pydantic models from schemas.py
-7. Use existing patterns - do not introduce new libraries without justification
+1. Preserve existing comments and docstrings unless directly related to your change.
+2. Keep edits scoped cleanly to the task; avoid unrelated refactors.
+3. Keep LF (`\n`) line endings (enforced by `.gitattributes`).
+4. Never commit `.env`, API keys, `data/`, `sandbox/`, or live credentials; run the secrets scan under [Verification Commands](#verification-commands) before committing.
+5. Follow the non-clinical interaction boundaries in `AGENTS.md` when changing prompts or UI.
 
 ---
 
 ## Backend Conventions (Python / FastAPI)
 
-### File Structure
-```python
-"""
-Module docstring explaining purpose.
-"""
+### Module & Router Structure
+- New backend modules must have module-level docstrings, `from __future__ import annotations`, and type annotations.
+- Routes live in domain modules under `backend/app/routers/` and are mounted in `backend/app/main.py`.
+- All request and response contracts should use strict Pydantic v2 models in `backend/app/schemas.py` (`response_model=...` + Python return type annotations).
 
-from __future__ import annotations
-
-import stdlib_modules
-import third_party_modules
-from app.internal_modules import stuff
-
-logger = logging.getLogger(__name__)
-
-class ServiceName:
-    """Docstring."""
-    
-    def __init__(self) -> None:
-        settings = get_settings()
-        # ... init
-    
-    async def public_method(self, arg: str) -> ReturnType:
-        """Docstring with description."""
-        pass
-```
-
-### Settings
-- All configuration comes from environment variables via app/config.py
-- Access via: `from app.config import get_settings; settings = get_settings()`
-- Add new env vars to both config.py AND .env
+### Settings & Paths
+- Load configuration through `from app import config; settings = config.get_settings()` (via module attribute so test patching applies).
+- Add new environment variables to both `backend/app/config.py` and `.env.example`.
+- Use `settings.resolved_sandbox_dir()`, `settings.resolved_skills_dir()`, and `settings.DATA_DIR` rather than hardcoding `/app/*` paths so non-Docker local runs and tests remain portable.
 
 ### Database
-- All DB operations are async via aiosqlite
-- Use the helper functions in database.py (get_character, add_message, etc.)
-- Do NOT create new database connections - use the existing helpers
-- Parameterized queries only (no f-strings in SQL)
+- All DB operations are async via `aiosqlite` using helpers in `backend/app/database.py` (parameterized queries only; no f-strings in SQL).
+- Schema changes use versioned `PRAGMA user_version` migrations in `init_db()`.
+- Use atomic conditional updates (e.g., `deduct_user_credits`, `claim_and_credit_payment`) for balances and state transitions.
 
-### Streaming
-- All streaming endpoints use SSE format: `data: {json}\n\n` with `data: [DONE]\n\n` terminator
-- Return StreamingResponse with media_type="text/event-stream"
-- Include headers: Cache-Control: no-cache, X-Accel-Buffering: no
+### Streaming & Error Handling
+- Chat and agent SSE endpoints emit JSON objects: `data: {"text": "..."}\n\n` (or structured event JSON), `data: {"error": "..."}\n\n` on failure, and `data: [DONE]\n\n` as the terminator.
+- Never leak `str(exc)` or stack traces in HTTP error responses; log full exceptions with `logger.exception(...)` and return sanitized user-facing messages.
+- Do not log PII (plaintext emails, prompts, proxy credentials) or raw `X-Forwarded-For` values.
 
-### Error Handling
-- Use HTTPException for API errors
-- Log errors with logger.exception() for stack traces
-- Return user-friendly error messages
-- Never expose internal details in error responses
-
-### Tools
-- New tools go in tools.py
-- Must be added to both TOOLS_SCHEMA (JSON schema) and TOOL_DISPATCH (function map)
-- Tool functions must be async
-- Tool functions should return JSON-serializable results
+### Security Boundaries
+- Validate all external HTTP(S) targets through `backend/app/ssrf.py` (`validate_public_url` / `safe_fetch_text`).
+- Keep `CodeSandbox` subprocess environments scrubbed (`PATH`, `HOME`, `TMPDIR`, `LANG` on POSIX plus minimal Windows system/temp vars on `nt`), process-group and rlimit isolated via `preexec_fn` (`os.setsid()`, `RLIMIT_CPU`, `RLIMIT_FSIZE`, falling back to `start_new_session=True` when `resource` is unavailable), output-capped, and drained cleanly on timeout/cancellation.
+- Never expose filesystem paths or arbitrary kwargs from LLM tool calls.
 
 ---
 
 ## Frontend Conventions (React / Vanilla CSS)
 
-### Component Structure
-```jsx
-import React, { useState, useEffect } from 'react';
-import { IconName } from 'lucide-react';
-
-export default function ComponentName({ prop1, prop2 }) {
-  const [state, setState] = useState(initialValue);
-  
-  useEffect(() => {
-    // side effects
-  }, [dependencies]);
-  
-  const handleAction = () => {
-    // handler
-  };
-  
-  return (
-    <div className="component-name">
-      {/* JSX */}
-    </div>
-  );
-}
-```
+### Components & Accessibility
+- Keep components in `frontend/src/components/` and shared hooks in `frontend/src/hooks/`.
+- Use semantic `<button>` elements for interactive controls, bind `<label htmlFor="...">` + `id`, provide `role="dialog" aria-modal="true"` and `Escape` handling on modals/drawers, and maintain WCAG AA contrast and `:focus-visible` outlines.
+- Never use `dangerouslySetInnerHTML` for chat or user content; render inline formatting via pure React elements (`splitInlineMarkdown`).
 
 ### Styling
-- USE vanilla CSS with the design system from index.css
-- DO NOT use Tailwind utility classes (flex, p-2, space-y-4, etc.)
-- Reference CSS custom properties: var(--bg-primary), var(--accent-primary), etc.
-- For component-specific styles, add classes to index.css
-- For one-off styles, use inline style={{ }} objects
-- The design aesthetic is: dark glassmorphic, indigo/violet accents, Inter font
+- Use vanilla CSS with the custom properties and shared classes in `frontend/src/index.css` (do not introduce Tailwind utility classes).
+- Support `prefers-reduced-motion: reduce`.
 
-### Key CSS Classes Available
-- .glass-panel - Glassmorphic container (backdrop-filter blur, border, gradient)
-- .icon-btn - Icon button base style
-- .recording - Active recording state (red glow)
-- .glow-danger - Red pulsing glow animation
-- .animate-fade-in - Fade in animation
-- .animate-slide-in-right - Slide from right
-- .streaming-cursor - Blinking cursor for streaming text
-- .chat-area, .chat-messages, .chat-input-area - Chat layout
-- .message, .message-user, .message-assistant - Message bubbles
-- .send-btn - Send button
-
-### API Calls
-- Use fetch() for all API calls
-- For streaming: use the useSSE hook's startStream() method
-- For file uploads: use FormData
-- Proxy is configured: just use /api/... paths (no need for full URLs)
-
-### State Management
-- Use React useState/useCallback/useEffect (no Redux/Zustand)
-- Shared state is lifted to App.jsx and passed as props
-- API data is fetched in the component that needs it
-
-### Icons
-- Use lucide-react for all icons
-- Import only the icons you need: `import { Mic, Send } from 'lucide-react'`
+### API Calls & State
+- Use `apiFetch` and `readErrorDetail` from `frontend/src/api.js` for all authenticated `/api/*` requests so tab-scoped `sessionStorage` bearer tokens and single-flight refresh retention work consistently.
+- Clean up `AbortController`s, intervals, `blob:` object URLs, and any cloned Three.js materials created by a component on unmount or character change (leave shared `useGLTF`-cached geometries and textures intact so remounted avatars reuse them safely).
+- Use `lucide-react` for icons.
 
 ---
 
-## Docker Conventions
+## Verification Commands
 
-### Volumes
-- ./data/ - Persistent data (SQLite DB, ChromaDB)
-- ./sandbox/ - Code execution workspace
-- Source code is volume-mounted for hot reload in dev
-
-### Networking
-- Frontend proxies /api/* to backend:8000
-- Services communicate via Docker network (use service names: backend, frontend)
-
-### GPU
-- Backend container has GPU access via NVIDIA Container Toolkit
-- Use deploy.resources.reservations.devices in docker-compose.yml
-
----
-
-## Testing
-
-### Backend
 ```bash
-# Test health
-curl http://localhost:8000/api/health
+# Backend tests
+cd backend && python -B -m unittest discover -s tests -v
 
-# Test chat
-curl -X POST http://localhost:8000/api/chat \
-  -H "Content-Type: application/json" \
-  -d '{"character_id": 1, "message": "Hello"}'
+# Frontend tests & build
+cd frontend && npm test && npm run build
 
-# Test STT
-curl -X POST http://localhost:8000/api/stt \
-  -F "file=@recording.webm"
-
-# Test image
-curl -X POST http://localhost:8000/api/chat/image \
-  -F "file=@photo.jpg" \
-  -F "message=What is this?" \
-  -F "character_id=1"
+# Secrets scan (tracked and new files)
+git ls-files -co --exclude-standard -z | xargs -0 python3 .claude/skills/secrets-guard/scripts/scan_secrets.py
 ```
-
-### Frontend
-- Open browser devtools console for errors
-- Check Network tab for failed requests
-- Test on mobile viewport (Chrome DevTools device toolbar)

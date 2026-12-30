@@ -1,147 +1,116 @@
-﻿# AI Companion - Current Codebase Map
+# AI Companion — Codebase Map
 
-This document maps every file in the project, what it does, and how the pieces connect.
-Give this to any AI agent so they understand the existing code before making changes.
+This document maps the repository layout and primary data flows.
 
 ## Directory Structure
 
 ```
 AI_Companion/
-├── .env                          # All environment variables
-├── docker-compose.yml            # Orchestrates backend + frontend containers
-├── docs/                         # These planning documents
+├── .env.example                      # Environment template (copy to .env)
+├── .github/workflows/                # CI: backend.yml & frontend.yml
+├── Caddyfile                         # Production reverse proxy (TLS, CSP, stdout logs)
+├── docker-compose.yml                # Dev orchestration (127.0.0.1 ports, --reload)
+├── docker-compose.production.yml     # Prod orchestration (Caddy + internal expose)
+├── AGENTS.md                         # Agent guidelines & interaction boundaries
+├── docs/                             # Project overview, auth, coding standards, iOS guide
 │
 ├── backend/
-│   ├── Dockerfile                # CUDA 12.2.2 + Python 3.11 + ffmpeg
-│   ├── requirements.txt          # Python dependencies
-│   └── app/
-│       ├── __init__.py           # Empty
-│       ├── config.py             # Settings singleton (loads .env)
-│       ├── database.py           # SQLite async: characters + messages tables
-│       ├── schemas.py            # Pydantic request/response models
-│       ├── characters.py         # Default character definitions
-│       ├── stt.py                # Speech-to-text (local Whisper + cloud)
-│       ├── llm.py                # LLM chat service (OpenRouter, streaming, tools)
-│       ├── memory.py             # ChromaDB vector memory per character
-│       ├── sandbox.py            # Code execution sandbox (Python/JS)
-│       ├── tools.py              # Tool functions + OpenAI function schema
-│       ├── research.py           # Research agent (search + synthesize + PDF)
-│       └── main.py               # FastAPI app, all routes, lifespan init
+│   ├── Dockerfile                    # Non-root appuser, CUDA 12.2.2, Python 3.11, Playwright
+│   ├── .dockerignore
+│   ├── requirements.txt              # Runtime Python packages
+│   ├── requirements-test.txt         # Pinned lightweight test dependencies
+│   ├── app/
+│   │   ├── main.py                   # FastAPI app, lifespan, CORS, X-Request-ID, router mounting
+│   │   ├── config.py                 # Pydantic Settings + production validators
+│   │   ├── state.py                  # Shared app.state accessors & graceful shutdown cleanup
+│   │   ├── auth.py                   # JWT creation/refresh, bcrypt, trusted-proxy IP & AuthRateLimiter
+│   │   ├── rate_limit.py             # Shared sliding-window rate limiter (IPv6 /64 normalized)
+│   │   ├── http_utils.py             # Bounded upload/body readers, log sanitization & safe image serving
+│   │   ├── database.py               # Async SQLite (WAL, PRAGMA user_version, atomic credits/claims)
+│   │   ├── schemas.py                # Pydantic v2 request & response schemas
+│   │   ├── ssrf.py                   # Shared public-URL & hop-by-hop redirect SSRF validator
+│   │   ├── characters.py             # Default character seeds
+│   │   ├── companion.py              # Opt-in Companion Mode affection tiers, scoring, expression tag parser & directive
+│   │   ├── stt.py                    # Speech-to-text (local Faster Whisper + cloud STT)
+│   │   ├── llm.py                    # OpenRouter streaming chat, tool dispatch, prompt assembly
+│   │   ├── memory.py                 # ChromaDB vector memory per character
+│   │   ├── sandbox.py                # Scrubbed-env subprocess sandbox (killpg, pipe drain, cap)
+│   │   ├── skills.py                 # Dynamic Python skill loader with name regex & rollback
+│   │   ├── browser.py                # Shared locked Playwright BrowserService + SSRF route guard
+│   │   ├── tools.py                  # Async tools (web_search, read_webpage, PDF, email, etc.)
+│   │   ├── agents.py                 # Specialist agents (Research, Writer, Code, Analysis)
+│   │   ├── orchestrator.py           # Multi-agent planner & SSE orchestrator
+│   │   ├── research.py               # Deep research pipeline & background job runner
+│   │   ├── payments.py               # Stripe, PayPal, BTCPay webhooks & credit packs
+│   │   ├── crypto_swap.py            # Simulated crypto-to-USDC spot-rate logger (no live trades)
+│   │   ├── notifications.py          # VAPID Web Push sender
+│   │   ├── avatar_generator.py       # 2D image avatar generator (IMAGE_API_KEY)
+│   │   ├── avatar3d_service.py       # Ready Player Me 3D avatar generator
+│   │   └── routers/                  # Modular domain routers:
+│   │       ├── system.py             # /api/health, /api/config
+│   │       ├── auth.py               # /api/auth/*
+│   │       ├── characters.py         # /api/characters/*
+│   │       ├── chat.py               # Chat, history, uploads, and chat PDF downloads
+│   │       ├── media.py              # /api/stt, /api/tts
+│   │       ├── tools.py              # /api/code/execute*, /api/agent/research*, /api/memory/search
+│   │       ├── agents.py             # /api/agents/orchestrate
+│   │       ├── skills.py             # /api/skills*
+│   │       ├── browser.py            # /api/browser/*
+│   │       ├── payments.py           # /api/payments/*
+│   │       └── notifications.py      # /api/notifications/*
+│   ├── skill_examples/               # Optional skills to copy into the skills folder (video_clip)
+│   └── tests/                        # unittest suite
 │
-├── frontend/
-│   ├── Dockerfile                # Node 20 Alpine
-│   ├── package.json              # React 18, Vite 6, lucide-react
-│   ├── index.html                # Entry HTML with Google Fonts
-│   ├── vite.config.js            # Vite config with PWA + API proxy
-│   ├── public/
-│   │   └── manifest.json         # PWA manifest
-│   └── src/
-│       ├── main.jsx              # React root render
-│       ├── index.css             # Full design system (CSS custom props)
-│       ├── App.jsx               # Root layout, state, sidebar + chat
-│       ├── components/
-│       │   ├── Sidebar.jsx       # Character list, new character button
-│       │   ├── ChatArea.jsx      # Messages, streaming, input, image send
-│       │   ├── VoiceRecorder.jsx # VAD-based hands-free mic (mute/unmute)
-│       │   ├── ImageCapture.jsx  # Camera + photo library picker
-│       │   ├── SettingsPanel.jsx # STT toggle, character editor
-│       │   └── StatusBar.jsx     # Health display bar
-│       └── hooks/
-│           ├── useSSE.js         # SSE streaming hook (POST + GET modes)
-│           └── useBackgroundAudio.js  # AudioContext + mediaSession
-│
-├── data/                         # Docker volume: SQLite DB + ChromaDB
-└── sandbox/                      # Docker volume: code execution workspace
+└── frontend/
+    ├── Dockerfile                    # Dev Vite image
+    ├── Dockerfile.prod               # Multi-stage build + pinned serve@14.2.4
+    ├── .dockerignore
+    ├── package.json                  # React 18, Vite 6, Three.js / R3F, lucide-react
+    ├── index.html                    # Entry HTML + single /manifest.json link
+    ├── vite.config.js                # Vite + Workbox PWA config + /api dev proxy
+    ├── public/
+    │   ├── manifest.json             # Single PWA manifest (shortcuts: /?mode=voice, /?tab=characters)
+    │   ├── offline.html              # Offline health probe & URL/fragment restoration
+    │   ├── offline.js                # CSP-safe offline recovery probe & exponential backoff script
+    │   ├── sw-push.js                # Web Push & notificationclick handler
+    │   ├── avatars/                  # Default GLB 3D avatars
+    │   └── icons/                    # PWA icons
+    ├── src/
+    │   ├── main.jsx
+    │   ├── index.css                 # Dark glassmorphic design system & responsive layout
+    │   ├── App.jsx                   # Root layout, auth state, character & panel state
+    │   ├── api.js                    # Tab-scoped sessionStorage & single-flight refresh client
+    │   ├── pwaNavigation.js          # Workbox navigation matcher & 5xx fallback hook
+    │   ├── utils/                    # SSE stream reader, markdown/PDF, companion, avatar motion, Stage captions, streamed speech/barge-in utils
+    │   ├── components/               # UI components & accessible modals/drawers
+    │   └── hooks/                    # useSSE, useBackgroundAudio, useAvatarAudio, useSentiment, useDialogFocus
+    └── tests/                        # node:test suite (api, avatarModel, avatarMotion, companion, pwa, reportMarkdown, researchPolling, speechStream, sse_and_ui, stage)
 ```
 
 ## Key Data Flows
 
-### Text Chat Flow
-1. User types message or VAD captures speech -> STT -> text
-2. Frontend sends POST /api/chat with {character_id, message}
-3. Backend LLMService.stream_chat():
-   a. Fetches character from SQLite
-   b. Gets last 50 messages for context
-   c. Recalls top-5 relevant memories from ChromaDB
-   d. Builds messages array (system prompt + memories + history + user turn)
-   e. Calls OpenRouter streaming completion with tools
-   f. If tool_calls received: executes tools, feeds results back, continues
-   g. Yields text chunks as SSE data events
-   h. After stream ends: saves user + assistant messages to SQLite
-   i. Embeds the exchange into ChromaDB for long-term memory
-4. Frontend useSSE hook reads the stream, updates UI character by character
+### Text & Image Chat Flow
+1. Frontend checks tab-scoped session (`apiFetch`) and streams `POST /api/chat` (JSON) or `POST /api/chat/image` (multipart upload capped at `MAX_UPLOAD_BYTES`).
+2. For image uploads, the backend validates MIME type, persists the image under `DATA_DIR/uploads/{uuid}.{ext}`, passes a transient data URI to `LLMService.stream_chat()`, and persists `/api/uploads/{filename}` (never raw base64) in SQLite.
+3. `LLMService.stream_chat()` loads recent messages, recalls relevant memories, routes the request to `character.model_override` when set (with billing tier classified against that effective model), and (when `companion_mode` is enabled on the character) loads the signed-in account's `character_relationships` row. `build_messages()` combines the character prompt, the greeting that opened the conversation (quoted, because some models reject a history that starts with the assistant), optional server-generated companion relationship and expression-tag directive, and the app's non-clinical boundary while keeping recalled memories in an untrusted reference message outside the system prompt.
+4. `_stream_reply()` runs the tools a response asks for and sends the results back, for at most `_MAX_TOOL_STEPS` steps or `_TOOL_TIME_BUDGET_SECONDS`; the last request sets `tool_choice` to `none`. Every request carries the tool list and any `reasoning_details` the model returned, because some providers reject a follow-up without them. A model that refuses tools outright is asked again without them; other refusals of a character's own model become a `ChatModelError` with a message the user can act on. After the first step, `tools.follow_up_tool_error()` allows only tools that cannot send chat details to an address a web page chose. When `companion_mode` is enabled, `ExpressionTagFilter` strips `[emotion:..., action:...]` tags anywhere in the reply, including unknown values, and emits typed `chat_emotion` SSE events without storing the raw tags in chat history.
+5. Every content chunk is emitted as `data: {"text": "..."}\n\n`, errors and blank replies (including tag-only responses) emit `data: {"error": "..."}\n\n` without persisting fake assistant messages, advancing affection, or deducting credits, and streams terminate with `data: [DONE]\n\n`. When the client hangs up mid-reply, the user message and the text so far are saved without advancing affection.
+6. `ChatArea.jsx` parses SSE envelopes safely (preserving numeric/boolean JSON tokens), renders inline markdown (`**bold**`, `` `code` ``, `http(s)` links) with pure React elements (no `dangerouslySetInnerHTML`), displays optional per-character greetings and quick-action prompt chips, applies per-character `voice_id` overrides for TTS, streams completed sentences through `utils/speechStream.js` (`createSentenceStreamSplitter` + `createSpeechQueue`, auto-on for browser TTS and opt-in with single-item look-ahead prefetch for cloud TTS), supports an avatar-first Stage Mode that fills the app window, with a collapsible history drawer and live captions while keeping `HumanAvatar3D` and `VoiceRecorder` mounted, wires echo-resistant voice barge-in (`createEchoTracker` and `evaluateBargeIn` in `VoiceRecorder.jsx`, `removeCompanionEcho` for the transcript) to interrupt active generation/speech, drives `HumanAvatar3D` poses/actions from typed `chat_emotion` events (`utils/avatarModel.js` copies the GLB together with its skeleton, and `utils/avatarMotion.js` holds the poses and gestures), updates the opt-in `CompanionMeter` on typed `chat_affection` events, and fetches `/api/uploads/*` images through `apiFetch()` into tracked `blob:` URLs revoked on cleanup.
+7. In authenticated text chat, `generate_pdf` stages PDF bytes in memory. SQLite saves them in `chat_pdfs` in the same transaction as the assistant message. The stream emits `{"type":"chat_pdfs","text":"","pdf_ids":[...]}` (and, for companion-mode characters, `{"type":"chat_affection","text":"",...}` after an atomic `record_companion_interaction()` update) before `[DONE]`, and history includes those IDs only for the generating account. The same account can fetch `GET /api/chat/pdfs/{pdf_id}` through `apiFetch()`; the model does not receive paths or download IDs.
 
-### Image Chat Flow
-1. User selects image via ImageCapture (File object)
-2. Frontend sends POST /api/chat/image as multipart FormData:
-   - field "file": the image File
-   - field "message": text prompt
-   - field "character_id": integer
-3. Backend reads image bytes, base64-encodes, creates data URI
-4. Passes to LLMService.stream_chat() with image_url parameter
-5. build_messages() formats as OpenAI vision content (image_url type)
-6. Tools are SKIPPED when image is present (some models conflict)
-7. Response streams back via SSE same as text chat
+### Agent Orchestration Flow
+1. `POST /api/agents/orchestrate` plans tasks, runs the agents, merges their results, and streams each step as a JSON event.
+2. `generate_pdf` stages bytes on the agent, as in chat. Runs are not stored, so `task_completed` carries them as base64 in `pdfs`, and `AgentPanel.jsx` keeps them only while it is open.
 
-### Voice Activity Detection (VAD) Flow
-1. User taps mic button to "unmute" (toggles isMuted state)
-2. Browser requests microphone permission
-3. AudioContext + AnalyserNode monitors volume in real-time via requestAnimationFrame
-4. When volume > threshold: marks isSpeaking = true
-5. When volume drops below threshold for 2 seconds: 
-   a. Stops current MediaRecorder chunk
-   b. Sends audio blob to POST /api/stt
-   c. Immediately starts new MediaRecorder for next phrase
-6. STT returns transcript text
-7. onVoiceMessage callback fires -> handleSend(text) -> auto-sends to AI
-8. While AI is streaming (isStreaming=true), VAD loop ignores microphone input
-9. When AI finishes, VAD resumes listening
+### Deep Research Flow
+1. `POST /api/agent/research` reserves credits, records a `research_jobs` row with their cost, and returns its `job_id`.
+2. `ResearchJobRunner` runs the job in the background and saves the report before the credits are kept.
+3. `database.fail_research_jobs()` marks a job failed and returns its credits in one transaction, so they are returned exactly once. Errors and shutdowns settle their own job; startup settles any job a killed process left behind. This assumes one backend process per database, as both Compose files run.
+4. `GET /api/agent/research` lists the account's jobs newest first (paginated via optional `limit` and `offset` with a `has_more` flag), `GET /api/agent/research/{job_id}` returns progress and the report, and `/pdf` renders it in memory with `tools.render_pdf_bytes()`. Other accounts get `404`.
+5. `DELETE /api/agent/research/{job_id}` only removes finished jobs, because an unfinished row still holds the credits to return.
+6. `ResearchPanel.jsx` polls sequentially (via `utils/researchPolling.js`) while a job is unfinished without overlapping slow requests, supports loading older pages, and renders reports through `utils/reportMarkdown.js`. Reports quote untrusted pages, so they are never treated as HTML and only `http(s)` links are clickable.
 
-### Memory System
-- Each character has a ChromaDB collection named "character_{id}"
-- After every chat exchange, the full "User: X\nAssistant: Y" is embedded and stored
-- Before each new chat, top-5 semantically similar memories are recalled
-- Memories are injected into the system prompt under "## Relevant memories"
-- Embeddings use OpenRouter's text-embedding-3-small model
-
-### Tool Calling
-Available tools the LLM can invoke:
-1. web_search(query) - Tavily API or fallback httpx search
-2. read_webpage(url) - Fetch and extract text, respects crawl delay
-3. execute_code(language, code) - Python or JavaScript via subprocess
-4. generate_pdf(html_content) - ReportLab PDF generation
-5. send_email(to, subject, body) - SMTP (needs config)
-6. recall_memory(character_id, query) - Search ChromaDB
-
-Tools are defined in TOOLS_SCHEMA (OpenAI function calling format) and dispatched via TOOL_DISPATCH dict.
-
-## CSS Design System (index.css)
-
-Key CSS custom properties:
-```css
---bg-primary: #0a0a1a          /* Deep dark background */
---bg-secondary: #12122a        /* Slightly lighter */
---bg-glass: rgba(255,255,255,0.03)  /* Glassmorphism */
---bg-glass-hover: rgba(255,255,255,0.06)
---border-glass: rgba(255,255,255,0.08)
---accent-primary: #6366f1      /* Indigo */
---accent-secondary: #8b5cf6    /* Violet */
---accent-glow: rgba(99,102,241,0.3)
---text-primary: #e2e8f0
---text-secondary: #94a3b8
---text-muted: #64748b
---success: #10b981
---warning: #f59e0b
---danger: #ef4444
-```
-
-Key classes: .glass-panel (backdrop-filter blur + border), .icon-btn, .recording, .glow-danger, .animate-fade-in, .streaming-cursor
-
-## SSE Format
-All streaming endpoints use this format:
-```
-data: {"text": "chunk of text"}\n\n
-data: {"text": "more text"}\n\n
-data: [DONE]\n\n
-```
-The frontend useSSE hook handles both JSON and raw text fallback.
+### Authentication & Billing Flow
+- `require_api_user` protects all `/api/*` routes except explicit public endpoints in `PUBLIC_ENDPOINTS`.
+- `POST /api/auth/refresh` preserves `HTTPException` (`401`) for invalid/expired tokens while surfacing unexpected backend errors as HTTP `500` so `api.js` retains the tab session across transient outages.
+- `PaymentService` verifies Stripe and BTCPay webhooks via HMAC signatures (fail-closed when secrets are unset), binds PayPal order capture and invoice reads to `payment["user_id"] == user["id"]`, and uses single-transaction `database.claim_and_credit_payment()` transitions so credits are minted atomically at most once.
