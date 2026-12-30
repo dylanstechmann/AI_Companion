@@ -11,7 +11,7 @@ permissions:
 jobs:
   frontend:
     runs-on: ubuntu-24.04
-    container: node:24-bookworm
+    container: node:20-bookworm
     timeout-minutes: 10
     defaults:
       run:
@@ -23,3 +23,16 @@ jobs:
       - run: npm ci
       - run: npm test
       - run: npm run build
+      - name: Verify built PWA assets
+        run: |
+          test -f dist/index.html
+          test -f dist/manifest.json
+          test -f dist/offline.html
+          test -f dist/offline.js
+          test -f dist/sw.js
+          test -f dist/sw-push.js
+          test ! -f dist/manifest.webmanifest
+          grep -q '/sw-push.js' dist/sw.js
+          grep -Eq 'url:["'\'']offline\.html["'\'']' dist/sw.js
+          grep -Eq 'url:["'\'']offline\.js["'\'']' dist/sw.js
+          ! grep -Eq 'url:["'\'']index\.html["'\'']' dist/sw.js

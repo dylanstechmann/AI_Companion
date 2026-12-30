@@ -1,23 +1,47 @@
 # AI Companion — Production Docker Compose
-# Uses built images (no source volume mounts), Caddy for SSL, restricted CORS.
+# Uses built images (no source volume mounts), named data volumes owned by
+# appuser, an explicit internal bridge subnet for trusted proxy headers, and
+# Caddy for TLS + strict CSP.
 
 services:
   backend:
     build:
       context: ./backend
       dockerfile: Dockerfile
-    ports:
-      - "8000:8000"
+    expose:
+      - "8000"
     volumes:
-      - ./data:/app/data
-      - ./sandbox:/app/sandbox
+      - companion_data:/app/data
+      - companion_sandbox:/app/sandbox
     env_file: .env
-    command: ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8000"]
+    command:
+      - "uvicorn"
+      - "app.main:app"
+      - "--host"
+      - "0.0.0.0"
+      - "--port"
+      - "8000"
+      - "--proxy-headers"
+      - "--forwarded-allow-ips"
+      - "172.30.0.0/24"
+      - "--timeout-graceful-shutdown"
+      - "5"
     environment:
       - NVIDIA_VISIBLE_DEVICES=all
       - APP_ENV=production
       - ALLOW_REGISTRATION=false
       - ALLOW_DEMO_LOGIN=false
+      - ALLOW_MOCK_PAYMENTS=false
+      - TRUSTED_PROXIES=127.0.0.1,::1,172.30.0.0/24
+    networks:
+      - companion_net
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    pids_limit: 512
+    # For CPU-only hosts (or STT_MODE=cloud), remove this `deploy` GPU reservation
+    # block (or override it via a Compose override file) and set WHISPER_DEVICE=cpu.
     deploy:
       resources:
         reservations:
@@ -25,6 +49,11 @@ services:
             - driver: nvidia
               count: 1
               capabilities: [gpu]
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
     restart: unless-stopped
     healthcheck:
       test: ["CMD", "curl", "-f", "http://localhost:8000/api/health"]
@@ -37,12 +66,29 @@ services:
     build:
       context: ./frontend
       dockerfile: Dockerfile.prod
-    ports:
-      - "3000:3000"
+    expose:
+      - "3000"
+    networks:
+      - companion_net
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
     depends_on:
       backend:
         condition: service_healthy
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
     restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:3000/').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 15s
 
   caddy:
     image: caddy:2-alpine
@@ -50,15 +96,44 @@ services:
       - "80:80"
       - "443:443"
     volumes:
-      - ./Caddyfile:/etc/caddy/Caddyfile
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
       - caddy_data:/data
       - caddy_config:/config
+    networks:
+      - companion_net
+    cap_drop:
+      - ALL
+    cap_add:
+      - NET_BIND_SERVICE
+    security_opt:
+      - no-new-privileges:true
     depends_on:
-      - backend
-      - frontend
+      backend:
+        condition: service_healthy
+      frontend:
+        condition: service_healthy
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
     restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "wget", "-q", "--spider", "http://127.0.0.1:2019/config/"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+
+networks:
+  companion_net:
+    driver: bridge
+    ipam:
+      config:
+        - subnet: 172.30.0.0/24
 
 volumes:
+  companion_data:
+  companion_sandbox:
   caddy_data:
   caddy_config:
-

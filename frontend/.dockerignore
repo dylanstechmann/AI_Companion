@@ -1,0 +1,14 @@
+.env
+.env.*
+!.env.example
+.git/
+.gitignore
+.vite/
+node_modules/
+dist/
+tests/
+coverage/
+*.log
+npm-debug.log*
+temp/
+tmp/

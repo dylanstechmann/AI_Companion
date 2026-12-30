@@ -1,13 +1,14 @@
 # ---------------------------------------------------------------------------
 # AI Companion – Backend Dockerfile
-# Base: NVIDIA CUDA 11.8 + cuDNN 8 (Ubuntu 22.04)
+# Base: NVIDIA CUDA 12.2.2 + cuDNN 8 (Ubuntu 22.04)
 # Provides: Python 3.11, ffmpeg, Node.js 20, pip dependencies
 # ---------------------------------------------------------------------------
 FROM nvidia/cuda:12.2.2-cudnn8-runtime-ubuntu22.04
 
 ENV DEBIAN_FRONTEND=noninteractive \
     PYTHONDONTWRITEBYTECODE=1 \
-    PYTHONUNBUFFERED=1
+    PYTHONUNBUFFERED=1 \
+    PLAYWRIGHT_BROWSERS_PATH=/ms-playwright
 
 # ---- System packages + Python 3.11 (deadsnakes PPA) -----------------------
 RUN apt-get update && apt-get install -y --no-install-recommends \
@@ -36,14 +37,23 @@ COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 
 # ---- Playwright + Chromium (Phase 3: Browser Automation) -------------------
-RUN playwright install chromium --with-deps
+RUN playwright install chromium --with-deps && \
+    chmod -R a+rX /ms-playwright
 
-# ---- Application source ----------------------------------------------------
-COPY . .
+# ---- Unprivileged user & writable directories ------------------------------
+RUN groupadd --system --gid 10001 appuser && \
+    useradd --system --uid 10001 --gid appuser --create-home --home-dir /home/appuser --shell /bin/bash appuser
 
-# ---- Sandbox directory (restricted execution area) -------------------------
-RUN mkdir -p /app/sandbox && chmod 700 /app/sandbox
+# ---- Application source (owned by root:root, read-only to appuser) ---------
+COPY --chown=root:root . .
+
+# ---- Runtime directories (writable by appuser only) ------------------------
+RUN mkdir -p /app/data /app/sandbox /app/logs && \
+    chmod 700 /app/sandbox && \
+    chown -R appuser:appuser /app/data /app/sandbox /app/logs
+
+USER appuser
 
 EXPOSE 8000
 
-ENTRYPOINT ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8000", "--reload"]
+CMD ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8000"]

@@ -1,15 +1,18 @@
 services:
   backend:
     build: ./backend
+    command: ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8000", "--reload", "--reload-dir", "/app/app"]
     ports:
       - "127.0.0.1:8000:8000"
     volumes:
-      - ./backend:/app
-      - ./data:/app/data
-      - ./sandbox:/app/sandbox
+      - ./backend/app:/app/app:ro
+      - companion_data:/app/data
+      - companion_sandbox:/app/sandbox
     env_file: .env
     environment:
       - NVIDIA_VISIBLE_DEVICES=all
+    # For CPU-only hosts (or STT_MODE=cloud), remove this `deploy` GPU reservation
+    # block (or override it via docker-compose.override.yml) and set WHISPER_DEVICE=cpu.
     deploy:
       resources:
         reservations:
@@ -17,15 +20,32 @@ services:
             - driver: nvidia
               count: 1
               capabilities: [gpu]
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
     restart: unless-stopped
 
   frontend:
     build: ./frontend
     ports:
       - "127.0.0.1:3000:3000"
+    environment:
+      - VITE_API_PROXY_TARGET=http://backend:8000
+      - VITE_ALLOWED_HOSTS=${VITE_ALLOWED_HOSTS:-}
     volumes:
       - ./frontend:/app
       - /app/node_modules
     depends_on:
       - backend
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
     restart: unless-stopped
+
+volumes:
+  companion_data:
+  companion_sandbox:

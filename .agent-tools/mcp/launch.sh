@@ -1,11 +1,11 @@
 #!/bin/sh
 # Interpreter-robust launcher for agent-toolbox MCP servers.
-# Usage: sh launch.sh scholar_mcp.py   (or web_mcp.py)
+# Usage: sh launch.sh web_mcp.py
 # The system python3 may have a stripped stdlib in minimal images, so probe for
 # a Python that can actually import json/urllib before exec'ing the server.
 set -e
 DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
-SERVER="$DIR/$(basename "${1:-scholar_mcp.py}")"
+SERVER="$DIR/$(basename "${1:-web_mcp.py}")"
 
 pick() {
   for py in "$AGENT_TOOLS_PYTHON" python3 "$HOME/.local/bin/python3.12" \

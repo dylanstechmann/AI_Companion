@@ -1,12 +1,5 @@
 {
   "mcpServers": {
-    "scholar": {
-      "command": "sh",
-      "args": [
-        ".agent-tools/mcp/launch.sh",
-        "scholar_mcp.py"
-      ]
-    },
     "web": {
       "command": "sh",
       "args": [
@@ -41,7 +34,7 @@
         "mcp-for-blender"
       ],
       "env": {
-        "BLENDER_HOST": "192.168.65.254",
+        "BLENDER_HOST": "localhost",
         "BLENDER_PORT": "9876",
         "DISABLE_TELEMETRY": "true"
       }
