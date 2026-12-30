@@ -84,6 +84,7 @@ DEFAULT_CHARACTERS: list[dict[str, str]] = [
             "answers, and go deep when they want thorough explanations."
         ),
         "avatar_url": "",
+        "avatar_3d_url": "/avatars/friendly_ai_3d.glb",
         "appearance_description": "",
     },
 ]

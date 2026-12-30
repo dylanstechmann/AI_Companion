@@ -2,31 +2,22 @@
 AI Companion — 3D Avatar Generation Service
 ============================================
 Generates Ready Player Me (RPM) 3D avatar GLB URLs from text descriptions.
-
-The Ready Player Me REST API (https://docs.readyplayer.me) can create avatars
-from a set of template assets.  When the API is unavailable (no API key
-configured, network failure, rate limit, etc.) the service gracefully falls
-back to a pair of pre-made male / female avatar GLB URLs so the rest of the
-application keeps working.
-
-A module-level singleton is exposed via :func:`get_avatar3d_service`.
 """
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import re
 from typing import Any, Optional
 
 import httpx
 
-from app.config import get_settings
+from app import config
+from app.http_utils import sanitize_log_value
 
 logger = logging.getLogger(__name__)
 
-# ---------------------------------------------------------------------------
-# Pre-made fallback avatars (Ready Player Me hosted GLB models)
-# ---------------------------------------------------------------------------
 DEFAULT_MALE_AVATAR_URL: str = (
     "https://models.readyplayer.me/64bfa15f0e72c63d7c3934a6.glb"
 )
@@ -34,18 +25,9 @@ DEFAULT_FEMALE_AVATAR_URL: str = (
     "https://models.readyplayer.me/64bfa15f0e72c63d7c3934a5.glb"
 )
 
-# Avatar IDs are the last path segment of the model URL (minus the extension).
 DEFAULT_MALE_AVATAR_ID: str = "64bfa15f0e72c63d7c3934a6"
 DEFAULT_FEMALE_AVATAR_ID: str = "64bfa15f0e72c63d7c3934a5"
 
-
-# ---------------------------------------------------------------------------
-# Feature parsing helpers
-# ---------------------------------------------------------------------------
-# Maps common descriptive words to RPM asset IDs / properties.  These mappings
-# are intentionally permissive — the RPM template API only supports a fixed
-# catalogue, so we pick the closest match and let the live API override
-# everything when it is available.
 _HAIR_COLOR_MAP: dict[str, str] = {
     "black": "Black",
     "dark": "Black",
@@ -86,7 +68,6 @@ _SKIN_TONE_MAP: dict[str, str] = {
 
 
 def _find_keyword(text: str, mapping: dict[str, str]) -> Optional[str]:
-    """Return the first mapped value whose key appears in *text*."""
     lowered = text.lower()
     for key, value in mapping.items():
         if re.search(rf"\b{re.escape(key)}\b", lowered):
@@ -95,7 +76,6 @@ def _find_keyword(text: str, mapping: dict[str, str]) -> Optional[str]:
 
 
 def _detect_gender(text: str) -> str:
-    """Best-effort gender detection from a description.  Returns 'male' or 'female'."""
     lowered = text.lower()
     female_markers = ("woman", "female", "girl", "she ", "her ", "lady")
     male_markers = ("man", "male", "boy", "he ", "his ", "guy")
@@ -114,34 +94,38 @@ class Avatar3DService:
         client: Optional[httpx.AsyncClient] = None,
         rpm_api_base_url: Optional[str] = None,
     ) -> None:
+        self._injected_client: Optional[httpx.AsyncClient] = client
         self._client: Optional[httpx.AsyncClient] = client
-        settings = get_settings()
-        self._rpm_api_base_url: str = (
-            rpm_api_base_url
-            or getattr(settings, "RPM_API_BASE_URL", "https://api.readyplayer.me/v1")
-        )
-        self._rpm_api_key: str = getattr(settings, "RPM_API_KEY", "")
-        self._rpm_subdomain: str = getattr(settings, "RPM_SUBDOMAIN", "")
+        self._client_loop: Optional[asyncio.AbstractEventLoop] = None
+        self._rpm_api_base_url_override: Optional[str] = rpm_api_base_url
 
-    # -- HTTP client ---------------------------------------------------------
     async def _get_client(self) -> httpx.AsyncClient:
-        if self._client is None:
+        if self._injected_client is not None:
+            return self._injected_client
+        loop = asyncio.get_running_loop()
+        if (
+            self._client is None
+            or self._client.is_closed
+            or self._client_loop is not loop
+        ):
             self._client = httpx.AsyncClient(timeout=60.0)
+            self._client_loop = loop
         return self._client
 
     async def close(self) -> None:
-        """Close the underlying HTTP client if we own it."""
-        if self._client is not None:
-            await self._client.aclose()
-            self._client = None
+        if self._injected_client is not None:
+            return
+        if self._client is not None and not self._client.is_closed:
+            try:
+                loop = asyncio.get_running_loop()
+                if self._client_loop is loop:
+                    await self._client.aclose()
+            except Exception:
+                logger.debug("Ignoring error closing Avatar3DService client.", exc_info=True)
+        self._client = None
+        self._client_loop = None
 
-    # -- Feature parsing -----------------------------------------------------
     def _parse_description(self, description: str) -> dict[str, Any]:
-        """Extract avatar-relevant features from a free-text description.
-
-        Returns a dict with keys: ``gender``, ``hair_color``, ``eye_color``,
-        ``skin_tone``.  Any field that cannot be determined is ``None``.
-        """
         gender = _detect_gender(description)
         return {
             "gender": gender,
@@ -150,21 +134,20 @@ class Avatar3DService:
             "skin_tone": _find_keyword(description, _SKIN_TONE_MAP),
         }
 
-    def _build_avatar_payload(self, features: dict[str, Any], gender: str) -> dict[str, Any]:
-        """Build the JSON body for the RPM ``POST /avatars`` endpoint.
-
-        The RPM API accepts an ``assets`` object describing the avatar's
-        outward appearance.  Unknown / unsupported asset IDs are simply
-        ignored by the API, so we only include the properties we detected.
-        """
+    def _build_avatar_payload(
+        self,
+        features: dict[str, Any],
+        gender: str,
+        rpm_subdomain: str = "",
+    ) -> dict[str, Any]:
         payload: dict[str, Any] = {
             "data": {
                 "gender": gender,
                 "assets": {},
             }
         }
-        if self._rpm_subdomain:
-            payload["data"]["partner"] = self._rpm_subdomain
+        if rpm_subdomain:
+            payload["data"]["partner"] = rpm_subdomain
 
         assets: dict[str, Any] = payload["data"]["assets"]
         if features.get("hair_color"):
@@ -175,54 +158,45 @@ class Avatar3DService:
             assets["skinColor"] = features["skin_tone"]
         return payload
 
-    # -- Public API ----------------------------------------------------------
     async def generate_avatar_from_description(
         self,
         description: str,
-        gender: str = "male",
+        gender: Optional[str] = None,
     ) -> dict[str, str]:
         """Generate a 3D avatar GLB URL from a text description.
 
-        Parameters
-        ----------
-        description:
-            Natural-language description of the character's appearance.
-        gender:
-            ``"male"`` or ``"female"``.  When the description clearly
-            indicates a different gender, that takes precedence.
-
-        Returns
-        -------
-        dict
-            ``{"avatar_url", "thumbnail_url", "avatar_id"}``
+        When *gender* is omitted (``None``), ``_detect_gender(description)``
+        determines ``"male"`` or ``"female"``. If ``RPM_API_KEY`` is configured
+        and the RPM API call fails, raises ``RuntimeError`` rather than silently
+        returning a fallback and billing the user.
         """
-        detected_gender = _detect_gender(description) or gender
-        # If the caller explicitly passed a gender that disagrees with the
-        # auto-detected one, prefer the caller's choice (caller knows best).
-        effective_gender = gender if gender in ("male", "female") else detected_gender
+        effective_gender = (
+            gender if gender in ("male", "female") else _detect_gender(description)
+        )
         features = self._parse_description(description)
         features["gender"] = effective_gender
 
-        avatar_url: Optional[str] = None
-        avatar_id: Optional[str] = None
+        settings = config.get_settings()
+        rpm_api_key = getattr(settings, "RPM_API_KEY", "").strip()
+        rpm_base_url = (
+            self._rpm_api_base_url_override
+            or getattr(settings, "RPM_API_BASE_URL", "https://api.readyplayer.me/v1")
+        )
+        rpm_subdomain = getattr(settings, "RPM_SUBDOMAIN", "").strip()
 
-        if self._rpm_api_key:
-            try:
-                avatar_url, avatar_id = await self._create_rpm_avatar(
-                    features, effective_gender
-                )
-            except Exception:
-                logger.exception(
-                    "RPM avatar creation failed — falling back to default %s avatar.",
-                    effective_gender,
-                )
+        if rpm_api_key:
+            avatar_url, avatar_id = await self._create_rpm_avatar(
+                features,
+                effective_gender,
+                rpm_api_key=rpm_api_key,
+                rpm_base_url=rpm_base_url,
+                rpm_subdomain=rpm_subdomain,
+            )
         else:
-            logger.debug(
-                "RPM API key not configured — using default %s avatar.",
+            logger.warning(
+                "RPM_API_KEY not configured — using pre-made %s 3D avatar.",
                 effective_gender,
             )
-
-        if avatar_url is None or avatar_id is None:
             if effective_gender == "female":
                 avatar_url = DEFAULT_FEMALE_AVATAR_URL
                 avatar_id = DEFAULT_FEMALE_AVATAR_ID
@@ -238,26 +212,28 @@ class Avatar3DService:
         }
 
     async def _create_rpm_avatar(
-        self, features: dict[str, Any], gender: str
+        self,
+        features: dict[str, Any],
+        gender: str,
+        *,
+        rpm_api_key: str,
+        rpm_base_url: str,
+        rpm_subdomain: str = "",
     ) -> tuple[str, str]:
-        """Call the RPM API to create an avatar.
-
-        Returns a ``(glb_url, avatar_id)`` tuple.  Raises on any error so the
-        caller can fall back to a default avatar.
-        """
         client = await self._get_client()
-        payload = self._build_avatar_payload(features, gender)
-        headers = {"Content-Type": "application/json"}
-        if self._rpm_api_key:
-            headers["Authorization"] = f"Bearer {self._rpm_api_key}"
+        payload = self._build_avatar_payload(features, gender, rpm_subdomain=rpm_subdomain)
+        headers = {
+            "Content-Type": "application/json",
+            "Authorization": f"Bearer {rpm_api_key}",
+        }
 
-        url = f"{self._rpm_api_base_url.rstrip('/')}/avatars"
+        url = f"{rpm_base_url.rstrip('/')}/avatars"
         response = await client.post(url, headers=headers, json=payload)
         if response.status_code >= 400:
-            logger.warning(
+            logger.error(
                 "RPM API returned HTTP %d: %s",
                 response.status_code,
-                response.text[:300],
+                sanitize_log_value(response.text, 200),
             )
             raise RuntimeError(f"RPM API error (HTTP {response.status_code})")
 
@@ -275,10 +251,8 @@ class Avatar3DService:
 
     @staticmethod
     def _thumbnail_url(avatar_id: str, glb_url: str) -> str:
-        """Derive a 2D thumbnail PNG URL for the given avatar."""
         if avatar_id:
             return f"https://models.readyplayer.me/{avatar_id}.png"
-        # Last-ditch effort: swap the extension on the GLB URL.
         return glb_url.rsplit(".glb", 1)[0] + ".png"
 
     async def generate_avatar_from_photo(
@@ -286,14 +260,6 @@ class Avatar3DService:
         photo_bytes: bytes,
         description: str = "",
     ) -> dict[str, str]:
-        """Generate a 3D avatar from a photo.
-
-        A true photo-to-3D pipeline is out of scope for now; instead we use
-        any supplied *description* (which the caller may have extracted from
-        the photo via a vision model) and fall back to description-based
-        generation.  If no description is provided, a default avatar is
-        returned.
-        """
         if not description:
             logger.info(
                 "Photo-to-3D not implemented and no description supplied — "
@@ -307,23 +273,31 @@ class Avatar3DService:
         return await self.generate_avatar_from_description(description)
 
     async def get_default_male_avatar(self) -> str:
-        """Return a pre-made male RPM avatar GLB URL."""
         return DEFAULT_MALE_AVATAR_URL
 
     async def get_default_female_avatar(self) -> str:
-        """Return a pre-made female RPM avatar GLB URL."""
         return DEFAULT_FEMALE_AVATAR_URL
 
 
-# ---------------------------------------------------------------------------
-# Module-level singleton
-# ---------------------------------------------------------------------------
 _service: Optional[Avatar3DService] = None
 
 
 def get_avatar3d_service() -> Avatar3DService:
-    """Return the lazily-instantiated singleton ``Avatar3DService``."""
     global _service
     if _service is None:
         _service = Avatar3DService()
     return _service
+
+
+async def close_avatar3d_service() -> None:
+    """Close and reset the singleton Avatar3DService if instantiated."""
+    global _service
+    if _service is not None:
+        await _service.close()
+        _service = None
+
+
+def reset_avatar3d_service() -> None:
+    """Reset the singleton Avatar3DService (primarily for tests)."""
+    global _service
+    _service = None
