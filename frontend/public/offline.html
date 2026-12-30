@@ -97,7 +97,7 @@
       align-items: center;
       justify-content: center;
       gap: 8px;
-      background: linear-gradient(135deg, var(--accent), #7965f5);
+      background: linear-gradient(135deg, #5b46e8, #4c38d6);
       color: #fff;
       font-size: 15px;
       font-weight: 600;
@@ -106,7 +106,7 @@
       padding: 14px 28px;
       cursor: pointer;
       width: 100%;
-      box-shadow: 0 4px 16px rgba(147, 129, 255, 0.4);
+      box-shadow: 0 4px 16px rgba(91, 70, 232, 0.4);
       transition: all 0.2s ease;
     }
     .btn:hover {
@@ -115,6 +115,16 @@
     }
     .btn:active {
       transform: translateY(0);
+    }
+    .btn:focus-visible {
+      outline: 2px solid var(--cyan);
+      outline-offset: 2px;
+    }
+    .btn:disabled {
+      opacity: 0.55;
+      cursor: not-allowed;
+      transform: none;
+      box-shadow: none;
     }
     .diagnostics {
       margin-top: 24px;
@@ -157,6 +167,12 @@
       color: var(--muted);
       line-height: 1.45;
     }
+    @media (prefers-reduced-motion: reduce) {
+      .container, .pulse, .btn {
+        animation: none !important;
+        transition: none !important;
+      }
+    }
   </style>
 </head>
 <body>
@@ -180,7 +196,7 @@
     </p>
 
     <button id="retry-btn" class="btn" type="button">
-      <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+      <svg aria-hidden="true" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
         <path d="M21.5 2v6h-6M21.34 15.57a10 10 0 1 1-.57-8.38l5.67-5.67"/>
       </svg>
       Check Connection &amp; Reconnect
@@ -207,56 +223,6 @@
     </p>
   </main>
 
-  <script>
-    const retryButton = document.getElementById('retry-btn');
-    const retryStatus = document.getElementById('retry-status');
-    const openedDirectly = window.location.pathname === '/offline.html';
-    const destination = openedDirectly ? '/' : window.location.href;
-
-    function updateNetworkStatus() {
-      document.getElementById('net-status').innerHTML = navigator.onLine
-        ? '<span class="dot green"></span> Connected'
-        : '<span class="dot red"></span> Disconnected';
-    }
-
-    async function checkConnection() {
-      updateNetworkStatus();
-      if (retryButton.disabled) return;
-
-      retryButton.disabled = true;
-      retryStatus.textContent = 'Checking the Companion server…';
-      const controller = new AbortController();
-      const deadline = window.setTimeout(() => controller.abort(), 5000);
-      const options = { cache: 'no-store', signal: controller.signal };
-      try {
-        const health = await fetch('/api/health', options);
-        if (health.ok && (await health.json()).status === 'ok') {
-          // The API may recover before the frontend when routed separately.
-          const page = await fetch(destination, options);
-          if (page.ok && page.headers.get('content-type')?.startsWith('text/html')) {
-            window.clearInterval(poll);
-            // Assigning the current URL with a fragment can keep this offline document open.
-            if (openedDirectly) window.location.replace(destination);
-            else window.location.reload();
-            return;
-          }
-        }
-      } catch {
-        // A timeout, network error or invalid health response is a failed check.
-      } finally {
-        window.clearTimeout(deadline);
-        retryButton.disabled = false;
-      }
-      retryStatus.textContent = 'Companion server unavailable. Try again shortly.';
-    }
-
-    const poll = window.setInterval(() => {
-      if (navigator.onLine) void checkConnection();
-    }, 5000);
-    retryButton.addEventListener('click', checkConnection);
-    window.addEventListener('online', checkConnection);
-    window.addEventListener('offline', updateNetworkStatus);
-    updateNetworkStatus();
-  </script>
+  <script src="/offline.js" defer></script>
 </body>
 </html>

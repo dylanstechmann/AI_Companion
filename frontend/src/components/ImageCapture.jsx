@@ -1,87 +1,89 @@
-﻿import React, { useRef, useState } from 'react';
+import { useRef, useState, useEffect } from 'react';
 import { Camera, Image as ImageIcon } from 'lucide-react';
 
-export default function ImageCapture({ onImageSelect }) {
+const ACCEPTED_IMAGE_TYPES = 'image/png,image/jpeg,image/webp,image/gif';
+
+export default function ImageCapture({ onImageSelect, disabled = false }) {
   const [showOptions, setShowOptions] = useState(false);
+  const containerRef = useRef(null);
+  const triggerBtnRef = useRef(null);
   const fileInputRef = useRef(null);
   const cameraInputRef = useRef(null);
 
+  useEffect(() => {
+    if (disabled && showOptions) setShowOptions(false);
+  }, [disabled, showOptions]);
+
+  useEffect(() => {
+    if (!showOptions) return undefined;
+    const handlePointerDown = (e) => {
+      if (containerRef.current && !containerRef.current.contains(e.target)) {
+        setShowOptions(false);
+      }
+    };
+    const handleKeyDown = (e) => {
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        setShowOptions(false);
+        triggerBtnRef.current?.focus();
+      }
+    };
+    document.addEventListener('pointerdown', handlePointerDown);
+    document.addEventListener('keydown', handleKeyDown);
+    return () => {
+      document.removeEventListener('pointerdown', handlePointerDown);
+      document.removeEventListener('keydown', handleKeyDown);
+    };
+  }, [showOptions]);
+
   const handleFileChange = (e) => {
-    const file = e.target.files[0];
+    const file = e.target.files?.[0];
     if (file) {
-      onImageSelect(file); // Pass raw File object
+      onImageSelect(file);
     }
     setShowOptions(false);
-    // Reset input so the same file can be re-selected
     e.target.value = '';
   };
 
+  const handleContainerBlur = (e) => {
+    // Only dismiss when keyboard focus explicitly moves to another element outside
+    // the popover (outside pointer clicks are handled by the document pointerdown listener;
+    // macOS Safari/Firefox fire blur with relatedTarget === null on mouse click inside buttons).
+    if (showOptions && e.relatedTarget && !containerRef.current?.contains(e.relatedTarget)) {
+      setShowOptions(false);
+    }
+  };
+
   return (
-    <div style={{ position: 'relative' }}>
-      <button 
+    <div ref={containerRef} style={{ position: 'relative' }} onBlur={handleContainerBlur}>
+      <button
+        ref={triggerBtnRef}
         type="button"
-        className="icon-btn" 
-        onClick={() => setShowOptions(!showOptions)}
+        className="icon-btn"
+        disabled={disabled}
+        onClick={() => !disabled && setShowOptions((prev) => !prev)}
         title="Attach Image"
+        aria-label="Attach image"
+        aria-expanded={showOptions}
       >
         <Camera className="icon" />
       </button>
 
       {showOptions && (
-        <div className="image-capture-dropdown glass-panel animate-fade-in" style={{
-          position: 'absolute',
-          bottom: '100%',
-          left: 0,
-          marginBottom: '8px',
-          padding: '8px',
-          borderRadius: 'var(--radius-md)',
-          minWidth: '150px',
-          zIndex: 10,
-          display: 'flex',
-          flexDirection: 'column',
-          gap: '4px'
-        }}>
-          <button 
+        <div className="image-capture-dropdown animate-fade-in">
+          <button
             type="button"
-            style={{
-              display: 'flex',
-              alignItems: 'center',
-              gap: '8px',
-              padding: '8px',
-              borderRadius: 'var(--radius-sm)',
-              border: 'none',
-              background: 'transparent',
-              color: 'var(--text-primary)',
-              fontSize: '0.875rem',
-              cursor: 'pointer',
-              transition: 'background var(--transition-fast)'
-            }}
-            onMouseEnter={e => e.target.style.background = 'var(--bg-glass-hover)'}
-            onMouseLeave={e => e.target.style.background = 'transparent'}
-            onClick={() => fileInputRef.current.click()}
+            className="image-capture-option"
+            onClick={() => fileInputRef.current?.click()}
           >
             <ImageIcon size={16} />
             Photo Library
           </button>
-          
-          <button 
+
+          <button
             type="button"
-            style={{
-              display: 'flex',
-              alignItems: 'center',
-              gap: '8px',
-              padding: '8px',
-              borderRadius: 'var(--radius-sm)',
-              border: 'none',
-              background: 'transparent',
-              color: 'var(--text-primary)',
-              fontSize: '0.875rem',
-              cursor: 'pointer',
-              transition: 'background var(--transition-fast)'
-            }}
-            onMouseEnter={e => e.target.style.background = 'var(--bg-glass-hover)'}
-            onMouseLeave={e => e.target.style.background = 'transparent'}
-            onClick={() => cameraInputRef.current.click()}
+            className="image-capture-option"
+            onClick={() => cameraInputRef.current?.click()}
           >
             <Camera size={16} />
             Take Photo
@@ -89,21 +91,20 @@ export default function ImageCapture({ onImageSelect }) {
         </div>
       )}
 
-      {/* Hidden file inputs */}
-      <input 
-        type="file" 
-        accept="image/*" 
+      <input
+        type="file"
+        accept={ACCEPTED_IMAGE_TYPES}
         style={{ display: 'none' }}
-        ref={fileInputRef} 
-        onChange={handleFileChange} 
+        ref={fileInputRef}
+        onChange={handleFileChange}
       />
-      <input 
-        type="file" 
-        accept="image/*" 
-        capture="environment" 
+      <input
+        type="file"
+        accept={ACCEPTED_IMAGE_TYPES}
+        capture="environment"
         style={{ display: 'none' }}
-        ref={cameraInputRef} 
-        onChange={handleFileChange} 
+        ref={cameraInputRef}
+        onChange={handleFileChange}
       />
     </div>
   );

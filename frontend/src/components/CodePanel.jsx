@@ -1,167 +1,198 @@
-import { apiFetch } from '../api.js';
+import useSSE from '../hooks/useSSE.js';
 import { useState, useRef, useCallback, useEffect } from 'react';
 import { Play, Square, Copy, Check, ChevronDown, ChevronUp, Terminal } from 'lucide-react';
 
+const MAX_OUTPUT_LINES = 500;
+
 /**
  * CodePanel — Terminal-style panel for live code execution output.
- *
  * Connects to POST /api/code/execute/stream and displays output in real-time.
- *
- * Props:
- *   language: 'python' | 'javascript'
- *   code: string (the code to execute)
- *   autoRun: boolean (if true, executes on mount)
  */
 export default function CodePanel({ language = 'python', code, autoRun = false }) {
   const [output, setOutput] = useState([]);
-  const [isRunning, setIsRunning] = useState(false);
   const [isExpanded, setIsExpanded] = useState(true);
   const [exitCode, setExitCode] = useState(null);
   const [executionTime, setExecutionTime] = useState(null);
   const [copied, setCopied] = useState(false);
-  const abortRef = useRef(null);
-  const outputEndRef = useRef(null);
 
-  // Auto-scroll to bottom
+  const bodyRef = useRef(null);
+  const copyTimerRef = useRef(null);
+  const pendingLinesRef = useRef([]);
+  const flushRafRef = useRef(null);
+
+  const { startStream, isStreaming: isRunning, close: closeStream } = useSSE();
+
+  // Scroll body container without per-line smooth-scroll layout thrashing
   useEffect(() => {
-    outputEndRef.current?.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
-  }, [output]);
+    const el = bodyRef.current;
+    if (!el || !isExpanded) return;
+    const raf = requestAnimationFrame(() => {
+      el.scrollTop = el.scrollHeight;
+    });
+    return () => cancelAnimationFrame(raf);
+  }, [output, isExpanded]);
 
-  const runCode = useCallback(async () => {
+  const flushLines = useCallback(() => {
+    if (flushRafRef.current !== null) {
+      cancelAnimationFrame(flushRafRef.current);
+      flushRafRef.current = null;
+    }
+    const batch = pendingLinesRef.current;
+    if (!batch.length) return;
+    pendingLinesRef.current = [];
+    setOutput((prev) => {
+      const combined = prev.length + batch.length <= MAX_OUTPUT_LINES
+        ? [...prev, ...batch]
+        : [...prev, ...batch].slice(-MAX_OUTPUT_LINES);
+      return combined;
+    });
+  }, []);
+
+  const enqueueLine = useCallback((line) => {
+    pendingLinesRef.current.push(line);
+    if (flushRafRef.current === null) {
+      flushRafRef.current = requestAnimationFrame(() => {
+        flushRafRef.current = null;
+        flushLines();
+      });
+    }
+  }, [flushLines]);
+
+  const runCode = useCallback(() => {
+    if (flushRafRef.current !== null) {
+      cancelAnimationFrame(flushRafRef.current);
+      flushRafRef.current = null;
+    }
+    pendingLinesRef.current = [];
     setOutput([]);
     setExitCode(null);
     setExecutionTime(null);
-    setIsRunning(true);
     setIsExpanded(true);
 
-    const controller = new AbortController();
-    abortRef.current = controller;
-
-    try {
-      const res = await apiFetch('/api/code/execute/stream', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ language, code }),
-        signal: controller.signal,
-      });
-
-      if (!res.ok) throw new Error(`HTTP ${res.status}`);
-
-      const reader = res.body.getReader();
-      const decoder = new TextDecoder();
-      let buffer = '';
-
-      while (true) {
-        const { done, value } = await reader.read();
-        if (done) break;
-
-        buffer += decoder.decode(value, { stream: true });
-        const lines = buffer.split('\n');
-        buffer = lines.pop() || '';
-
-        for (const line of lines) {
-          if (!line.startsWith('data: ')) continue;
-          const data = line.slice(6);
-          if (data === '[DONE]') continue;
-
-          try {
-            const event = JSON.parse(data);
-            if (event.type === 'output') {
-              setOutput((prev) => [...prev, {
-                text: event.text,
-                stream: event.stream || 'stdout',
-              }]);
-            } else if (event.type === 'status') {
-              setExitCode(event.exit_code);
-              setExecutionTime(event.execution_time);
-            }
-          } catch {
-            // Non-JSON line, skip
+    startStream(
+      '/api/code/execute/stream',
+      { language, code },
+      (event) => {
+        if (event.type === 'output') {
+          enqueueLine({
+            text: event.text,
+            stream: event.stream || 'stdout',
+          });
+        } else if (event.type === 'status') {
+          flushLines();
+          setExitCode(event.exit_code ?? null);
+          setExecutionTime(event.execution_time ?? null);
+          if (event.error) {
+            enqueueLine({
+              text: `Error: ${event.error}`,
+              stream: 'stderr',
+            });
+            flushLines();
           }
+        } else if (event.error) {
+          enqueueLine({
+            text: `Error: ${event.error}`,
+            stream: 'stderr',
+          });
+          flushLines();
         }
+      },
+      () => {
+        flushLines();
+      },
+      {
+        mode: 'json',
+        errorFallback: 'Execution failed',
+        onError: (msg) => {
+          enqueueLine({
+            text: `Error: ${msg}`,
+            stream: 'stderr',
+          });
+          flushLines();
+        },
       }
-    } catch (err) {
-      if (err.name !== 'AbortError') {
-        setOutput((prev) => [...prev, {
-          text: `Error: ${err.message}`,
-          stream: 'stderr',
-        }]);
-      }
-    } finally {
-      setIsRunning(false);
-      abortRef.current = null;
-    }
-  }, [language, code]);
+    );
+  }, [language, code, startStream, enqueueLine, flushLines]);
 
   const stopCode = useCallback(() => {
-    if (abortRef.current) {
-      abortRef.current.abort();
-      setIsRunning(false);
-    }
-  }, []);
+    closeStream();
+    flushLines();
+  }, [closeStream, flushLines]);
 
-  const copyOutput = useCallback(() => {
+  const copyOutput = useCallback(async () => {
     const text = output.map((o) => o.text).join('\n');
-    navigator.clipboard.writeText(text).then(() => {
+    if (!navigator.clipboard?.writeText) return;
+    try {
+      await navigator.clipboard.writeText(text);
       setCopied(true);
-      setTimeout(() => setCopied(false), 2000);
-    });
+      if (copyTimerRef.current) clearTimeout(copyTimerRef.current);
+      copyTimerRef.current = setTimeout(() => setCopied(false), 2000);
+    } catch {
+      // Clipboard permission denied or unavailable
+    }
   }, [output]);
 
-  // Auto-run on mount if requested
   useEffect(() => {
     if (autoRun) runCode();
     return () => {
-      if (abortRef.current) abortRef.current.abort();
+      if (flushRafRef.current !== null) cancelAnimationFrame(flushRafRef.current);
+      if (copyTimerRef.current) clearTimeout(copyTimerRef.current);
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
   const langLabel = language === 'python' ? 'Python' : 'JavaScript';
-  const langColor = language === 'python' ? 'var(--accent-primary)' : 'var(--accent-secondary)';
+  const langColor = language === 'python' ? 'var(--text-accent)' : 'var(--accent-tertiary)';
 
   return (
     <div className="code-panel">
-      {/* Header */}
-      <div className="code-panel-header" onClick={() => setIsExpanded(!isExpanded)}>
+      <div className="code-panel-header">
         <div className="code-panel-title">
-          <Terminal size={14} style={{ color: langColor }} />
+          <Terminal size={14} style={{ color: langColor }} aria-hidden="true" />
           <span className="code-panel-lang" style={{ color: langColor }}>{langLabel}</span>
           {isRunning && <span className="code-panel-running">● running</span>}
           {exitCode !== null && !isRunning && (
             <span className={`code-panel-exit ${exitCode === 0 ? 'exit-ok' : 'exit-err'}`}>
               {exitCode === 0 ? '✓' : '✗'} exit {exitCode}
-              {executionTime !== null && ` · ${executionTime}s`}
+              {executionTime != null && ` · ${executionTime}s`}
             </span>
           )}
         </div>
-        <div className="code-panel-actions" onClick={(e) => e.stopPropagation()}>
+
+        <div className="code-panel-actions">
           {output.length > 0 && (
-            <button className="code-panel-btn" onClick={copyOutput} title="Copy output">
+            <button type="button" className="code-panel-btn" onClick={copyOutput} title="Copy output" aria-label="Copy output">
               {copied ? <Check size={14} /> : <Copy size={14} />}
             </button>
           )}
           {!isRunning ? (
-            <button className="code-panel-btn code-panel-run" onClick={runCode} title="Run code">
+            <button type="button" className="code-panel-btn code-panel-run" onClick={runCode} title="Run code" aria-label="Run code">
               <Play size={14} />
             </button>
           ) : (
-            <button className="code-panel-btn code-panel-stop" onClick={stopCode} title="Stop">
+            <button type="button" className="code-panel-btn code-panel-stop" onClick={stopCode} title="Stop" aria-label="Stop code">
               <Square size={14} />
             </button>
           )}
-          <button className="code-panel-btn" onClick={() => setIsExpanded(!isExpanded)}>
+          <button
+            type="button"
+            className="code-panel-btn"
+            onClick={() => setIsExpanded(!isExpanded)}
+            aria-expanded={isExpanded}
+            aria-label={isExpanded ? 'Collapse output' : 'Expand output'}
+          >
             {isExpanded ? <ChevronDown size={14} /> : <ChevronUp size={14} />}
           </button>
         </div>
       </div>
 
-      {/* Output */}
       {isExpanded && (
-        <div className="code-panel-body scrollbar-custom">
+        <div ref={bodyRef} className="code-panel-body scrollbar-custom">
           {output.length === 0 && !isRunning && (
             <div className="code-panel-empty">
-              Click ▶ to run this {langLabel} code
+              {exitCode !== null
+                ? 'No output'
+                : `Click ▶ to run this ${langLabel} code`}
             </div>
           )}
           {output.map((line, i) => (
@@ -177,7 +208,6 @@ export default function CodePanel({ language = 'python', code, autoRun = false }
               <span className="cursor-blink">▊</span>
             </div>
           )}
-          <div ref={outputEndRef} />
         </div>
       )}
     </div>

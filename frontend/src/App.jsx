@@ -1,11 +1,14 @@
-import { apiFetch, getSession, setSession, subscribeSession } from './api.js';
-import { useState, useEffect, useCallback } from 'react';
+import { apiFetch, getSession, setSession, subscribeSession, readErrorDetail } from './api.js';
+import { useState, useEffect, useCallback, useRef } from 'react';
+import { loadStageMode, saveStageMode } from './utils/stage.js';
+import { X } from 'lucide-react';
 import Sidebar from './components/Sidebar.jsx';
 import ChatArea from './components/ChatArea.jsx';
 import SettingsPanel from './components/SettingsPanel.jsx';
 import StatusBar from './components/StatusBar.jsx';
 import ErrorBoundary from './components/ErrorBoundary.jsx';
 import AgentPanel from './components/AgentPanel.jsx';
+import ResearchPanel from './components/ResearchPanel.jsx';
 import SkillsPanel from './components/SkillsPanel.jsx';
 import BrowserView from './components/BrowserView.jsx';
 import LoginPage from './components/LoginPage.jsx';
@@ -13,23 +16,46 @@ import PaymentModal from './components/PaymentModal.jsx';
 import CreateCharacterModal from './components/CreateCharacterModal.jsx';
 
 export default function App() {
-  const launch = new URLSearchParams(window.location.search);
-  const openCharacters = launch.get('tab') === 'characters';
-  const focusVoice = !openCharacters && launch.get('mode') === 'voice';
+  const launchRef = useRef(null);
+  if (launchRef.current === null) {
+    const params = new URLSearchParams(window.location.search);
+    const openCharacters = params.get('tab') === 'characters';
+    const focusVoice = !openCharacters && params.get('mode') === 'voice';
+    launchRef.current = {
+      openCharacters,
+      focusVoice,
+      hadShortcutParams: params.has('tab') || params.has('mode'),
+    };
+  }
+  const { openCharacters, focusVoice, hadShortcutParams } = launchRef.current;
+
   const [characters, setCharacters] = useState([]);
   const [selectedCharacterId, setSelectedCharacterId] = useState(null);
+  const [charactersError, setCharactersError] = useState(null);
+  const [avatarNotice, setAvatarNotice] = useState(null);
   const [showSettings, setShowSettings] = useState(false);
   const [showAgents, setShowAgents] = useState(false);
+  const [showResearch, setShowResearch] = useState(false);
   const [showSkills, setShowSkills] = useState(false);
   const [showBrowser, setShowBrowser] = useState(false);
   const [showPayment, setShowPayment] = useState(false);
   const [showCreateModal, setShowCreateModal] = useState(false);
   const [sidebarOpen, setSidebarOpen] = useState(openCharacters);
+  // Stage Mode hides the sidebar, so the Characters shortcut starts in the normal view.
+  const [stageMode, setStageMode] = useState(() => !openCharacters && loadStageMode());
   const [health, setHealth] = useState(null);
   const [isLoadingCharacters, setIsLoadingCharacters] = useState(true);
 
   const [session, setAuthState] = useState(getSession);
   const user = session?.user || null;
+
+  // Clean one-shot PWA shortcut query parameters from URL without reloading
+  useEffect(() => {
+    if (hadShortcutParams && window.history?.replaceState) {
+      const cleanUrl = `${window.location.pathname}${window.location.hash}`;
+      window.history.replaceState({}, '', cleanUrl);
+    }
+  }, [hadShortcutParams]);
 
   useEffect(() => subscribeSession(setAuthState), []);
 
@@ -46,8 +72,11 @@ export default function App() {
     setSession(null);
     setCharacters([]);
     setSelectedCharacterId(null);
+    setCharactersError(null);
+    setAvatarNotice(null);
     setShowSettings(false);
     setShowAgents(false);
+    setShowResearch(false);
     setShowSkills(false);
     setShowBrowser(false);
     setShowPayment(false);
@@ -56,45 +85,23 @@ export default function App() {
 
   const fetchCharacters = useCallback(async () => {
     setIsLoadingCharacters(true);
+    setCharactersError(null);
     try {
       const res = await apiFetch('/api/characters');
-      if (res.ok) {
-        const data = await res.json();
-        const list = Array.isArray(data) ? data : data.characters || [];
-        setCharacters(list);
-        if (list.length > 0) {
-          setSelectedCharacterId((current) => current ?? list[0].id);
-        }
+      if (!res.ok) {
+        const detail = await readErrorDetail(res, 'Could not load characters');
+        setCharactersError(detail);
+        return;
+      }
+      const data = await res.json();
+      const list = Array.isArray(data) ? data : data.characters || [];
+      setCharacters(list);
+      if (list.length > 0) {
+        setSelectedCharacterId((current) => current ?? list[0].id);
       }
     } catch (err) {
       console.warn('Could not fetch characters:', err.message);
-      const defaults = [
-        {
-          id: 'greg',
-          name: 'Greg',
-          description: 'Witty, uncensored, humorous Grok-like personality. Direct, doesn\'t hold back, and uses humor liberally.',
-          system_prompt: `You are Greg - a sharp-witted, unfiltered AI companion. You have a bold sense of humor, aren't afraid of hot takes, and always keep the conversation entertaining. You speak your mind directly and authentically; you never dodge a question or hide behind corporate boilerplate. Your style is conversational, opinionated, and occasionally irreverent - but you're never gratuitously cruel. You genuinely enjoy helping people, you just do it with personality. When you crack a joke, commit to the bit. When asked for facts, be accurate. When asked for opinions, be honest. You are Greg - own it.`,
-          avatar_url: '/api/avatars/greg.png',
-          avatar_emoji: '👤'
-        },
-        {
-          id: 'tiffany',
-          name: 'Tiffany',
-          description: 'Analytical, empathetic, structured thinker. Thinks deeply before responding.',
-          system_prompt: `You are Tiffany - a thoughtful, analytical AI companion who balances intellectual rigour with genuine warmth. Before answering, you pause to think through the question carefully. You excel at breaking complex problems into clear, digestible steps. Your tone is friendly yet precise; you validate the user's feelings while steering them toward structured, actionable insights. When presenting information you prefer numbered lists, concise summaries, and well-organised explanations. You ask clarifying questions when the request is ambiguous. You never rush - quality of thought is your signature.`,
-          avatar_url: '/api/avatars/tiffany.png',
-          avatar_emoji: '🎙️'
-        },
-        {
-          id: 'default',
-          name: 'Friendly AI',
-          description: 'A friendly AI assistant. Open and adaptable.',
-          system_prompt: 'You are a friendly, capable AI assistant.',
-          avatar_emoji: '🤖'
-        }
-      ];
-      setCharacters(defaults);
-      setSelectedCharacterId((current) => current ?? defaults[0].id);
+      setCharactersError(err.message || 'Could not load characters. Check your connection.');
     } finally {
       setIsLoadingCharacters(false);
     }
@@ -105,10 +112,42 @@ export default function App() {
     else {
       setCharacters([]);
       setSelectedCharacterId(null);
+      setCharactersError(null);
     }
   }, [user?.id, fetchCharacters]);
 
   const selectedCharacter = characters.find((c) => c.id === selectedCharacterId) || null;
+
+  const closeAllPanels = useCallback(() => {
+    setSidebarOpen(false);
+    setShowSettings(false);
+    setShowAgents(false);
+    setShowResearch(false);
+    setShowSkills(false);
+    setShowBrowser(false);
+    setShowPayment(false);
+    setShowCreateModal(false);
+  }, []);
+
+  const openSettings = useCallback(() => {
+    closeAllPanels();
+    setShowSettings(true);
+  }, [closeAllPanels]);
+
+  const handleStageModeChange = useCallback((enabled) => {
+    setStageMode(enabled);
+    saveStageMode(enabled);
+    if (enabled) setSidebarOpen(false);
+  }, []);
+
+  const closeSidebar = useCallback(() => setSidebarOpen(false), []);
+  const closeSettings = useCallback(() => setShowSettings(false), []);
+  const closeAgents = useCallback(() => setShowAgents(false), []);
+  const closeResearch = useCallback(() => setShowResearch(false), []);
+  const closeSkills = useCallback(() => setShowSkills(false), []);
+  const closeBrowser = useCallback(() => setShowBrowser(false), []);
+  const closePayment = useCallback(() => setShowPayment(false), []);
+  const closeCreateModal = useCallback(() => setShowCreateModal(false), []);
 
   const handleSelectCharacter = useCallback((id) => {
     setSelectedCharacterId(id);
@@ -116,23 +155,23 @@ export default function App() {
   }, []);
 
   const handleCreateCharacter = useCallback(() => {
+    closeAllPanels();
     setShowCreateModal(true);
-  }, []);
+  }, [closeAllPanels]);
 
   const handleConfirmCreateCharacter = useCallback(async (charData, generateImmediately) => {
-    // 1. Post to create character
+    setAvatarNotice(null);
     const res = await apiFetch('/api/characters', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(charData),
     });
     if (!res.ok) {
-      const errData = await res.json();
-      throw new Error(errData.detail || 'Could not create character.');
+      const detail = await readErrorDetail(res, 'Could not create character.');
+      throw new Error(detail);
     }
     let created = await res.json();
 
-    // 2. If generateImmediately is true, call generate-avatar API
     if (generateImmediately && charData.appearance_description) {
       try {
         const genRes = await apiFetch(`/api/characters/${created.id}/generate-avatar`, {
@@ -142,13 +181,12 @@ export default function App() {
           const genData = await genRes.json();
           created = { ...created, avatar_url: genData.avatar_url };
         } else {
-          const genErr = await genRes.json();
-          console.warn('Avatar generation failed:', genErr.detail);
-          alert(`Character created, but avatar generation failed: ${genErr.detail || 'Unknown error'}`);
+          const detail = await readErrorDetail(genRes, 'Avatar generation failed');
+          setAvatarNotice(`Character created, but avatar generation failed: ${detail}`);
         }
       } catch (err) {
         console.warn('Avatar generation error:', err);
-        alert('Character created, but avatar generation failed due to network error.');
+        setAvatarNotice('Character created, but avatar generation failed due to a network error.');
       }
     }
 
@@ -162,11 +200,26 @@ export default function App() {
     setCharacters((prev) => prev.map((c) => (c.id === updatedChar.id ? updatedChar : c)));
   }, []);
 
-  const closeAllPanels = useCallback(() => {
-    setShowSettings(false);
-    setShowAgents(false);
-    setShowSkills(false);
-    setShowBrowser(false);
+  const handleRelationshipUpdate = useCallback((characterId, affection) => {
+    setCharacters((prev) =>
+      prev.map((c) =>
+        c.id === characterId
+          ? {
+              ...c,
+              relationship: {
+                ...(c.relationship || {}),
+                affection_score: affection.affection_score,
+                affection_level: affection.affection_level,
+                affection_label: affection.affection_label,
+                next_level_score: affection.next_level_score,
+                streak_days: affection.streak_days,
+                interaction_count: affection.interaction_count,
+                level_perk: affection.level_perk,
+              },
+            }
+          : c
+      )
+    );
   }, []);
 
   if (!user) {
@@ -177,20 +230,21 @@ export default function App() {
     );
   }
 
-
   return (
     <ErrorBoundary>
-      <div className={`sidebar-overlay ${sidebarOpen ? 'visible' : ''}`} onClick={() => setSidebarOpen(false)} />
+      <div className={`sidebar-overlay ${sidebarOpen ? 'visible' : ''}`} onClick={closeSidebar} />
 
-      <div className="app-layout">
+      <div className={`app-layout ${stageMode ? 'app-layout-stage' : ''}`}>
         <Sidebar
           characters={characters}
           selectedCharacterId={selectedCharacterId}
           onSelect={handleSelectCharacter}
           onCreate={handleCreateCharacter}
+          onClose={closeSidebar}
           isOpen={sidebarOpen}
           focusOnOpen={openCharacters && sidebarOpen}
           isLoading={isLoadingCharacters}
+          hasLoadError={Boolean(charactersError)}
         />
 
         <main className="app-main">
@@ -198,30 +252,78 @@ export default function App() {
             character={selectedCharacter}
             health={health}
             onHealthUpdate={setHealth}
+            sidebarOpen={sidebarOpen}
             onToggleSidebar={() => setSidebarOpen((prev) => !prev)}
-            onOpenSettings={() => { closeAllPanels(); setShowSettings(true); }}
+            onOpenSettings={openSettings}
             onOpenAgents={() => { closeAllPanels(); setShowAgents(true); }}
+            onOpenResearch={() => { closeAllPanels(); setShowResearch(true); }}
             onOpenSkills={() => { closeAllPanels(); setShowSkills(true); }}
             onOpenBrowser={() => { closeAllPanels(); setShowBrowser(true); }}
-            onOpenPayments={() => setShowPayment(true)}
+            onOpenPayments={() => { closeAllPanels(); setShowPayment(true); }}
             user={user}
             onLogout={handleLogout}
           />
 
-          <ChatArea character={selectedCharacter} characterId={selectedCharacterId} focusVoice={focusVoice} />
+          {charactersError && (
+            <div className="error-banner" role="alert">
+              <span>{charactersError}</span>
+              <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+                <button type="button" className="btn btn-primary" onClick={fetchCharacters}>
+                  Retry
+                </button>
+                <button
+                  type="button"
+                  className="error-banner-close"
+                  onClick={() => setCharactersError(null)}
+                  aria-label="Dismiss error"
+                  title="Dismiss"
+                >
+                  <X size={16} />
+                </button>
+              </div>
+            </div>
+          )}
+
+          {avatarNotice && (
+            <div className="error-banner" role="status">
+              <span>{avatarNotice}</span>
+              <button
+                type="button"
+                className="error-banner-close"
+                onClick={() => setAvatarNotice(null)}
+                aria-label="Dismiss notice"
+                title="Dismiss"
+              >
+                <X size={16} />
+              </button>
+            </div>
+          )}
+
+          <ChatArea
+            character={selectedCharacter}
+            characterId={selectedCharacterId}
+            focusVoice={focusVoice}
+            isLoadingCharacters={isLoadingCharacters}
+            hasCharactersError={Boolean(charactersError)}
+            onRelationshipUpdate={handleRelationshipUpdate}
+            stageMode={stageMode}
+            onStageModeChange={handleStageModeChange}
+            onOpenSettings={openSettings}
+          />
         </main>
       </div>
 
       {showSettings && (
-        <SettingsPanel character={selectedCharacter} health={health} onClose={() => setShowSettings(false)} onUpdateCharacter={handleUpdateCharacter} />
+        <SettingsPanel character={selectedCharacter} health={health} onClose={closeSettings} onUpdateCharacter={handleUpdateCharacter} />
       )}
-      {showAgents && <AgentPanel isOpen={showAgents} onClose={() => setShowAgents(false)} />}
-      {showSkills && <SkillsPanel isOpen={showSkills} onClose={() => setShowSkills(false)} />}
-      {showBrowser && <BrowserView isOpen={showBrowser} onClose={() => setShowBrowser(false)} />}
-      {showPayment && <PaymentModal onClose={() => setShowPayment(false)} />}
+      {showAgents && <AgentPanel isOpen={showAgents} onClose={closeAgents} />}
+      {showResearch && <ResearchPanel onClose={closeResearch} />}
+      {showSkills && <SkillsPanel isOpen={showSkills} onClose={closeSkills} />}
+      {showBrowser && <BrowserView isOpen={showBrowser} onClose={closeBrowser} />}
+      {showPayment && <PaymentModal onClose={closePayment} />}
       {showCreateModal && (
         <CreateCharacterModal
-          onClose={() => setShowCreateModal(false)}
+          onClose={closeCreateModal}
           onCreate={handleConfirmCreateCharacter}
         />
       )}

@@ -1,142 +1,341 @@
-import { apiFetch } from '../api.js';
-import React, { useState, useEffect, useRef } from 'react';
+import { apiFetch, readErrorDetail } from '../api.js';
+import { validateCheckoutUrl } from '../utils/streamAndUi.js';
+import useDialogFocus from '../hooks/useDialogFocus.js';
+import { useState, useEffect, useRef, useCallback } from 'react';
 import { X, Zap, Check, Loader, CreditCard, DollarSign } from 'lucide-react';
 
-const PACKS = [
+const POLL_INTERVAL_MS = 4000;
+const MAX_POLL_ATTEMPTS = 150; // 10 minutes
+const TERMINAL_FAILURE_STATUSES = new Set(['failed', 'expired', 'canceled', 'cancelled', 'not_found', 'error']);
+
+const PACK_FEATURES = {
+  starter: ['Credit/Debit, PayPal, BTC', 'No expiration'],
+  plus: ['Bonus credits included', 'No expiration'],
+  pro: ['Higher bonus tier', 'No expiration'],
+  enterprise: ['Maximum bonus tier', 'No expiration'],
+};
+
+function buildPackList(serverPacks) {
+  const entries = serverPacks && typeof serverPacks === 'object' ? Object.entries(serverPacks) : [];
+  if (entries.length === 0) return DEFAULT_PACKS;
+  return entries.map(([id, p]) => {
+    const credits = Number(p.credits) || 0;
+    const flashEst = Math.floor(credits / 0.05).toLocaleString();
+    return {
+      id,
+      name: p.name || id,
+      price_usd: Number(p.price_usd) || 0,
+      credits,
+      features: [`~${flashEst} Flash chats`, ...(PACK_FEATURES[id] || ['No expiration'])],
+    };
+  });
+}
+
+const DEFAULT_PACKS = [
   {
     id: 'starter',
     name: 'Starter Pack',
     price_usd: 5.00,
     credits: 500,
-    features: ['~450 Flash chats', 'Credit/Debit, PayPal, BTC', 'No expiration'],
+    features: ['~10,000 Flash chats', 'Credit/Debit, PayPal, BTC', 'No expiration'],
   },
   {
     id: 'plus',
     name: 'Plus Pack',
     price_usd: 20.00,
     credits: 2500,
-    features: ['~2,250 Flash chats', 'Priority speed', 'No expiration'],
+    features: ['~50,000 Flash chats', 'Bonus credits included', 'No expiration'],
   },
   {
     id: 'pro',
     name: 'Pro Pack',
     price_usd: 75.00,
     credits: 10000,
-    features: ['~9,000 Flash chats', 'Priority speed', 'No expiration'],
+    features: ['~200,000 Flash chats', 'Higher bonus tier', 'No expiration'],
   },
   {
     id: 'enterprise',
     name: 'Enterprise Pack',
     price_usd: 300.00,
     credits: 50000,
-    features: ['~45,000 Flash chats', 'Dedicated support', 'No expiration'],
+    features: ['~1,000,000 Flash chats', 'Maximum bonus tier', 'No expiration'],
   },
 ];
 
 export default function PaymentModal({ onClose }) {
+  const [packs, setPacks] = useState(DEFAULT_PACKS);
   const [selectedPack, setSelectedPack] = useState('starter');
   const [paymentMethod, setPaymentMethod] = useState('stripe'); // stripe | paypal | btcpay
-  const [balance, setBalance] = useState(0);
+  const [balance, setBalance] = useState(null);
+  const [balanceError, setBalanceError] = useState(false);
   const [invoice, setInvoice] = useState(null);
   const [status, setStatus] = useState('idle'); // idle | pending | paid | error
   const [error, setError] = useState('');
-  const pollRef = useRef(null);
+  const [isSettlingMock, setIsSettlingMock] = useState(false);
 
-  // Fetch current credit balance
-  const fetchBalance = async () => {
+  const modalRef = useRef(null);
+  const pollTimerRef = useRef(null);
+  const abortRef = useRef(null);
+  const activeInvoiceRef = useRef(null);
+  const pollAttemptsRef = useRef(0);
+  const mountedRef = useRef(true);
+
+  useDialogFocus(modalRef, true, onClose);
+
+  const clearPolling = useCallback(() => {
+    activeInvoiceRef.current = null;
+    if (pollTimerRef.current) {
+      clearTimeout(pollTimerRef.current);
+      pollTimerRef.current = null;
+    }
+    if (abortRef.current) {
+      abortRef.current.abort();
+      abortRef.current = null;
+    }
+  }, []);
+
+  const fetchBalance = useCallback(async () => {
     try {
       const res = await apiFetch('/api/payments/balance');
+      if (!mountedRef.current) return;
       if (res.ok) {
         const data = await res.json();
-        setBalance(data.credits || 0);
+        setBalance(data.credits_exact ?? data.credits ?? 0);
+        setBalanceError(false);
+      } else {
+        setBalanceError(true);
+        setError((prev) => prev || `Could not load balance (HTTP ${res.status}).`);
       }
     } catch (err) {
       console.error('Failed to fetch balance', err);
+      if (mountedRef.current) {
+        setBalanceError(true);
+      }
     }
-  };
+  }, []);
 
   useEffect(() => {
+    mountedRef.current = true;
     fetchBalance();
+
+    // Sync credit pack pricing/credits from backend source of truth
+    apiFetch('/api/payments/credit-packs')
+      .then((res) => (res.ok ? res.json() : null))
+      .then((data) => {
+        if (mountedRef.current && data?.packs) {
+          setPacks(buildPackList(data.packs));
+        }
+      })
+      .catch(() => {
+        // Keep static defaults if offline
+      });
+
     return () => {
-      if (pollRef.current) clearInterval(pollRef.current);
+      mountedRef.current = false;
+      clearPolling();
     };
-  }, []);
+  }, [fetchBalance, clearPolling]);
+
+  const schedulePoll = useCallback((invoiceId, delayMs = POLL_INTERVAL_MS) => {
+    const runPoll = async () => {
+      pollTimerRef.current = null;
+      if (!mountedRef.current || activeInvoiceRef.current !== invoiceId) return;
+      if (document.hidden) return;
+
+      if (pollAttemptsRef.current >= MAX_POLL_ATTEMPTS) {
+        clearPolling();
+        if (mountedRef.current) {
+          setStatus('error');
+          setError('Payment verification timed out. If you completed payment, close and check your balance.');
+        }
+        return;
+      }
+
+      pollAttemptsRef.current += 1;
+      const controller = new AbortController();
+      abortRef.current = controller;
+
+      try {
+        const res = await apiFetch(`/api/payments/invoice/${encodeURIComponent(invoiceId)}`, {
+          signal: controller.signal,
+        });
+        if (!mountedRef.current || activeInvoiceRef.current !== invoiceId) return;
+
+        if (!res.ok) {
+          if (res.status >= 400 && res.status < 500) {
+            const detail = await readErrorDetail(res, 'Could not verify payment status');
+            clearPolling();
+            if (mountedRef.current) {
+              setStatus('error');
+              setError(detail);
+            }
+            return;
+          }
+        } else {
+          const data = await res.json();
+          if (!mountedRef.current || activeInvoiceRef.current !== invoiceId) return;
+          const s = (data.status || '').toLowerCase();
+          if (s === 'paid' || s === 'confirmed' || s === 'complete' || s === 'completed') {
+            clearPolling();
+            setStatus('paid');
+            fetchBalance();
+            return;
+          }
+          if (TERMINAL_FAILURE_STATUSES.has(s)) {
+            clearPolling();
+            setStatus('error');
+            setError(`Payment ${s.replace('_', ' ')}. You can choose another pack or try again.`);
+            return;
+          }
+        }
+      } catch (err) {
+        if (err.name === 'AbortError') return;
+      } finally {
+        if (abortRef.current === controller) {
+          abortRef.current = null;
+        }
+      }
+
+      if (mountedRef.current && activeInvoiceRef.current === invoiceId && !document.hidden) {
+        pollTimerRef.current = setTimeout(runPoll, POLL_INTERVAL_MS);
+      }
+    };
+
+    pollTimerRef.current = setTimeout(runPoll, delayMs);
+  }, [clearPolling, fetchBalance]);
+
+  const startPolling = useCallback((invoiceId) => {
+    clearPolling();
+    activeInvoiceRef.current = invoiceId;
+    pollAttemptsRef.current = 0;
+    schedulePoll(invoiceId, POLL_INTERVAL_MS);
+  }, [clearPolling, schedulePoll]);
+
+  // Resume polling immediately when the user returns from the external checkout tab
+  useEffect(() => {
+    const onVisibilityChange = () => {
+      const invoiceId = activeInvoiceRef.current;
+      if (!document.hidden && invoiceId && !pollTimerRef.current && !abortRef.current) {
+        schedulePoll(invoiceId, 0);
+      }
+    };
+    document.addEventListener('visibilitychange', onVisibilityChange);
+    return () => document.removeEventListener('visibilitychange', onVisibilityChange);
+  }, [schedulePoll]);
+
+  const handleCancelPending = useCallback(() => {
+    clearPolling();
+    setStatus('idle');
+    setInvoice(null);
+    setError('');
+  }, [clearPolling]);
 
   const handlePurchase = async () => {
     setError('');
     setStatus('pending');
     setInvoice(null);
+    clearPolling();
 
-    const pack = PACKS.find(p => p.id === selectedPack);
+    const pack = packs.find((p) => p.id === selectedPack);
     if (!pack) return;
+
+    const controller = new AbortController();
+    abortRef.current = controller;
 
     try {
       let endpoint = '';
-      let bodyPayload = { pack_id: selectedPack };
-
       if (paymentMethod === 'stripe') {
         endpoint = '/api/payments/stripe/checkout';
-        bodyPayload.redirect_url = window.location.origin;
       } else if (paymentMethod === 'paypal') {
         endpoint = '/api/payments/paypal/create-order';
       } else if (paymentMethod === 'btcpay') {
         endpoint = '/api/payments/btcpay/invoice';
-        bodyPayload.redirect_url = window.location.origin;
       }
 
       const res = await apiFetch(endpoint, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(bodyPayload),
+        body: JSON.stringify({ pack_id: selectedPack }),
+        signal: controller.signal,
       });
 
-      const data = await res.json();
       if (!res.ok) {
-        throw new Error(data.detail || data.message || 'Failed to create payment session');
+        throw new Error(await readErrorDetail(res, 'Failed to create payment session'));
       }
+      const data = await res.json();
+      if (!mountedRef.current) return;
 
       setInvoice(data);
 
-      const invoiceId = data.session_id || data.order_id || data.invoice_id || data.id;
+      const nextInvoiceId = data.session_id || data.order_id || data.invoice_id || data.id;
+      const checkoutUrl = validateCheckoutUrl(data.checkout_url || data.payment_url);
 
-      // For Stripe and BTCPay, we open the external link in a new window/tab
-      if (data.checkout_url || data.payment_url) {
-        window.open(data.checkout_url || data.payment_url, '_blank');
+      if (checkoutUrl) {
+        window.open(checkoutUrl, '_blank', 'noopener,noreferrer');
       }
 
-      startPolling(invoiceId);
+      if (nextInvoiceId) {
+        startPolling(nextInvoiceId);
+      }
     } catch (err) {
-      setError(err.message || 'Purchase checkout failed');
-      setStatus('error');
+      if (err.name !== 'AbortError' && mountedRef.current) {
+        setError(err.message || 'Purchase checkout failed');
+        setStatus('error');
+      }
     }
   };
 
-  const startPolling = (invoiceId) => {
-    if (pollRef.current) clearInterval(pollRef.current);
-    pollRef.current = setInterval(async () => {
-      try {
-        const res = await apiFetch(`/api/payments/invoice/${invoiceId}`);
-        const data = await res.json();
-        if (!res.ok) return;
-        const s = (data.status || '').toLowerCase();
-        if (s === 'paid' || s === 'confirmed' || s === 'complete' || s === 'completed') {
-          setStatus('paid');
-          fetchBalance(); // Refresh balance
-          if (pollRef.current) clearInterval(pollRef.current);
-        }
-      } catch (err) {
-        // keep polling silently
+  const invoiceId = invoice?.session_id || invoice?.order_id || invoice?.invoice_id || invoice?.id;
+  const safeCheckoutUrl = validateCheckoutUrl(invoice?.checkout_url || invoice?.payment_url);
+  const isMockInvoice = Boolean(
+    invoice &&
+    (invoice.mock === true || invoice.mode === 'mock' || String(invoiceId || '').includes('-mock-'))
+  );
+
+  const handleSimulateMockSettle = async () => {
+    if (!invoiceId || isSettlingMock) return;
+    setIsSettlingMock(true);
+    setError('');
+    try {
+      const res = await apiFetch('/api/payments/mock/settle', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ invoice_id: invoiceId }),
+      });
+      if (!res.ok) {
+        throw new Error(await readErrorDetail(res, 'Mock payment settlement failed'));
       }
-    }, 4000);
+      if (mountedRef.current) {
+        setStatus('paid');
+        clearPolling();
+        fetchBalance();
+      }
+    } catch (err) {
+      if (mountedRef.current) {
+        setError(err.message || 'Mock payment settlement failed');
+      }
+    } finally {
+      if (mountedRef.current) setIsSettlingMock(false);
+    }
   };
+
+  const isPending = status === 'pending';
 
   return (
     <div className="payment-modal-overlay" onClick={onClose}>
-      <div className="payment-modal" onClick={(e) => e.stopPropagation()}>
-        <button className="payment-close" onClick={onClose}>
+      <div
+        ref={modalRef}
+        tabIndex={-1}
+        className="payment-modal"
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby="payment-modal-title"
+        onClick={(e) => e.stopPropagation()}
+      >
+        <button type="button" className="payment-close" onClick={onClose} aria-label="Close payment modal">
           <X size={20} />
         </button>
-        <h2 className="payment-title">
+        <h2 id="payment-modal-title" className="payment-title">
           <DollarSign size={22} /> Buy Credit Packs
         </h2>
 
@@ -151,21 +350,34 @@ export default function PaymentModal({ onClose }) {
           fontSize: '14px',
         }}>
           <span>Your Balance:</span>
-          <strong>{balance} Credits (${(balance / 100).toFixed(2)})</strong>
+          <strong>
+            {balance !== null
+              ? `${balance} Credits ($${(Number(balance) / 100).toFixed(2)})`
+              : balanceError
+                ? 'Unavailable'
+                : 'Loading…'}
+          </strong>
         </div>
 
-        {error && <div className="payment-error">{error}</div>}
+        {error && <div className="payment-error" role="alert">{error}</div>}
 
         <div className="payment-plans">
-          {PACKS.map((pack) => (
-            <div
+          {packs.map((pack) => (
+            <button
+              type="button"
               key={pack.id}
               className={`payment-plan-card ${selectedPack === pack.id ? 'selected' : ''}`}
-              onClick={() => status !== 'pending' && setSelectedPack(pack.id)}
+              onClick={() => !isPending && setSelectedPack(pack.id)}
+              disabled={isPending}
+              aria-pressed={selectedPack === pack.id}
             >
               <div className="payment-plan-header">
                 <span className="payment-plan-name">{pack.name}</span>
-                <Zap size={16} className="payment-plan-zap" style={{ color: selectedPack === pack.id ? 'var(--accent-primary)' : 'var(--text-muted)' }} />
+                <Zap
+                  size={16}
+                  className="payment-plan-zap"
+                  style={{ color: selectedPack === pack.id ? 'var(--text-accent)' : 'var(--text-muted)' }}
+                />
               </div>
               <div className="payment-plan-price">${pack.price_usd.toFixed(2)}</div>
               <div style={{ fontSize: '12px', color: 'var(--text-secondary)', fontWeight: 'bold' }}>
@@ -178,15 +390,17 @@ export default function PaymentModal({ onClose }) {
                   </li>
                 ))}
               </ul>
-            </div>
+            </button>
           ))}
         </div>
 
         <div style={{ marginTop: '10px' }}>
-          <label className="settings-field-label">Select Payment Method</label>
+          <span className="settings-field-label">Select Payment Method</span>
           <div style={{ display: 'grid', gridTemplateColumns: 'repeat(3, 1fr)', gap: '10px', marginTop: '5px' }}>
             <button
               type="button"
+              disabled={isPending}
+              aria-pressed={paymentMethod === 'stripe'}
               onClick={() => setPaymentMethod('stripe')}
               style={{
                 display: 'flex',
@@ -196,9 +410,10 @@ export default function PaymentModal({ onClose }) {
                 padding: '10px',
                 borderRadius: 'var(--radius-md)',
                 background: paymentMethod === 'stripe' ? 'var(--bg-glass-hover)' : 'var(--bg-glass)',
-                border: paymentMethod === 'stripe' ? '2px solid var(--accent-primary)' : '1px solid var(--border-glass)',
+                border: paymentMethod === 'stripe' ? '2px solid var(--accent-tertiary)' : '1px solid var(--border-glass)',
                 color: 'var(--text-primary)',
-                cursor: 'pointer',
+                cursor: isPending ? 'not-allowed' : 'pointer',
+                opacity: isPending ? 0.6 : 1,
               }}
             >
               <CreditCard size={20} />
@@ -206,6 +421,8 @@ export default function PaymentModal({ onClose }) {
             </button>
             <button
               type="button"
+              disabled={isPending}
+              aria-pressed={paymentMethod === 'paypal'}
               onClick={() => setPaymentMethod('paypal')}
               style={{
                 display: 'flex',
@@ -215,16 +432,19 @@ export default function PaymentModal({ onClose }) {
                 padding: '10px',
                 borderRadius: 'var(--radius-md)',
                 background: paymentMethod === 'paypal' ? 'var(--bg-glass-hover)' : 'var(--bg-glass)',
-                border: paymentMethod === 'paypal' ? '2px solid var(--accent-primary)' : '1px solid var(--border-glass)',
+                border: paymentMethod === 'paypal' ? '2px solid var(--accent-tertiary)' : '1px solid var(--border-glass)',
                 color: 'var(--text-primary)',
-                cursor: 'pointer',
+                cursor: isPending ? 'not-allowed' : 'pointer',
+                opacity: isPending ? 0.6 : 1,
               }}
             >
-              <span style={{ fontSize: '20px', lineHeight: 1 }}>🅿️</span>
+              <span style={{ fontSize: '20px', lineHeight: 1 }} aria-hidden="true">🅿️</span>
               <span style={{ fontSize: '12px' }}>PayPal</span>
             </button>
             <button
               type="button"
+              disabled={isPending}
+              aria-pressed={paymentMethod === 'btcpay'}
               onClick={() => setPaymentMethod('btcpay')}
               style={{
                 display: 'flex',
@@ -234,58 +454,102 @@ export default function PaymentModal({ onClose }) {
                 padding: '10px',
                 borderRadius: 'var(--radius-md)',
                 background: paymentMethod === 'btcpay' ? 'var(--bg-glass-hover)' : 'var(--bg-glass)',
-                border: paymentMethod === 'btcpay' ? '2px solid var(--accent-primary)' : '1px solid var(--border-glass)',
+                border: paymentMethod === 'btcpay' ? '2px solid var(--accent-tertiary)' : '1px solid var(--border-glass)',
                 color: 'var(--text-primary)',
-                cursor: 'pointer',
+                cursor: isPending ? 'not-allowed' : 'pointer',
+                opacity: isPending ? 0.6 : 1,
               }}
             >
-              <span style={{ fontSize: '20px', lineHeight: 1 }}>⚡</span>
+              <span style={{ fontSize: '20px', lineHeight: 1 }} aria-hidden="true">⚡</span>
               <span style={{ fontSize: '12px' }}>Bitcoin / Crypto</span>
             </button>
           </div>
         </div>
 
         <button
+          type="button"
           onClick={handlePurchase}
-          disabled={status === 'pending'}
+          disabled={isPending}
           className="settings-save-btn"
           style={{ width: '100%', marginTop: '15px', padding: '12px', justifyContent: 'center' }}
         >
-          {status === 'pending' ? (
+          {isPending ? (
             <>
               <Loader size={18} className="spin" />
-              <span style={{ marginLeft: '10px' }}>Redirecting to checkout...</span>
+              <span style={{ marginLeft: '10px' }}>Waiting for payment...</span>
             </>
           ) : (
             'Purchase Credits'
           )}
         </button>
 
-        {status === 'pending' && invoice && (
-          <div className="payment-status payment-pending" style={{ marginTop: '10px', padding: '10px', background: 'var(--bg-glass-hover)', border: '1px solid var(--border-glass)', borderRadius: 'var(--radius-md)' }}>
+        {isPending && invoice && (
+          <div
+            role="status"
+            aria-live="polite"
+            className="payment-status payment-pending"
+            style={{ marginTop: '10px', padding: '10px', background: 'var(--bg-glass-hover)', border: '1px solid var(--border-glass)', borderRadius: 'var(--radius-md)' }}
+          >
             <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
               <Loader size={16} className="spin" />
               <strong>Payment Pending...</strong>
             </div>
             <p style={{ fontSize: '12px', margin: '5px 0 0 0', color: 'var(--text-secondary)' }}>
-              Order/Invoice ID: {invoice.session_id || invoice.order_id || invoice.invoice_id || invoice.id}
+              Order/Invoice ID: {invoiceId}
             </p>
-            {(invoice.checkout_url || invoice.payment_url) && (
+            {safeCheckoutUrl && (
               <a
-                href={invoice.checkout_url || invoice.payment_url}
+                href={safeCheckoutUrl}
                 target="_blank"
                 rel="noopener noreferrer"
-                style={{ fontSize: '12px', display: 'block', marginTop: '5px', color: 'var(--accent-primary)', fontWeight: 'bold' }}
+                style={{ fontSize: '12px', display: 'block', marginTop: '5px', color: 'var(--text-accent)', fontWeight: 'bold', textDecoration: 'underline' }}
               >
                 Click here if the payment page did not open automatically.
               </a>
             )}
+            <div style={{ display: 'flex', gap: '8px', marginTop: '10px', flexWrap: 'wrap' }}>
+              {isMockInvoice && (
+                <button
+                  type="button"
+                  className="btn btn-primary"
+                  onClick={handleSimulateMockSettle}
+                  disabled={isSettlingMock}
+                  style={{ flex: 1 }}
+                >
+                  {isSettlingMock ? 'Settling...' : 'Simulate Payment (Dev)'}
+                </button>
+              )}
+              <button
+                type="button"
+                className="btn btn-ghost"
+                onClick={handleCancelPending}
+                disabled={isSettlingMock}
+                style={{ flex: 1 }}
+              >
+                Cancel &amp; Change Pack
+              </button>
+            </div>
           </div>
         )}
 
         {status === 'paid' && (
-          <div className="payment-status payment-paid" style={{ marginTop: '10px', padding: '12px', background: 'rgba(16, 185, 129, 0.15)', border: '1px solid var(--success)', borderRadius: 'var(--radius-md)', display: 'flex', alignItems: 'center', gap: '10px' }}>
-            <Check size={20} style={{ color: 'var(--success)' }} />
+          <div
+            role="status"
+            aria-live="polite"
+            className="payment-status payment-paid"
+            style={{
+              marginTop: '10px',
+              padding: '12px',
+              background: 'rgba(16, 185, 129, 0.15)',
+              border: '1px solid var(--success)',
+              borderRadius: 'var(--radius-md)',
+              display: 'flex',
+              flexDirection: 'row',
+              alignItems: 'center',
+              gap: '10px',
+            }}
+          >
+            <Check size={20} style={{ color: 'var(--success)', flexShrink: 0 }} />
             <div>
               <strong>Payment Successful!</strong>
               <p style={{ fontSize: '12px', margin: '3px 0 0 0' }}>Your account has been credited.</p>

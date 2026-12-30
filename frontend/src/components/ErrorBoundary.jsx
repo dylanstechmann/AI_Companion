@@ -3,11 +3,6 @@ import React from 'react';
 /**
  * ErrorBoundary — catches render errors and displays a fallback UI
  * instead of white-screening the entire app.
- *
- * Usage:
- *   <ErrorBoundary>
- *     <App />
- *   </ErrorBoundary>
  */
 export default class ErrorBoundary extends React.Component {
   constructor(props) {
@@ -35,24 +30,26 @@ export default class ErrorBoundary extends React.Component {
 
   render() {
     if (this.state.hasError) {
+      const showStack = !import.meta.env.PROD && this.state.errorInfo?.componentStack;
       return (
         <div className="error-boundary">
-          <div className="error-boundary-icon">⚠️</div>
+          <div className="error-boundary-icon" aria-hidden="true">⚠️</div>
           <h2 className="error-boundary-title">Something went wrong</h2>
           <p className="error-boundary-message">
             {this.state.error?.message || 'An unexpected error occurred.'}
           </p>
-          {this.state.errorInfo?.componentStack && (
+          {showStack && (
             <details className="error-boundary-details">
               <summary>Stack trace</summary>
               <pre>{this.state.errorInfo.componentStack}</pre>
             </details>
           )}
           <div className="error-boundary-actions">
-            <button className="error-boundary-btn" onClick={this.handleDismiss}>
+            <button type="button" className="error-boundary-btn" onClick={this.handleDismiss}>
               Try Again
             </button>
             <button
+              type="button"
               className="error-boundary-btn error-boundary-btn-primary"
               onClick={this.handleReload}
             >

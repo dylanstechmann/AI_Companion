@@ -1,131 +1,172 @@
-import { apiFetch } from '../api.js';
-import { useState, useRef, useCallback } from 'react';
-import { X, Play, Square, CheckCircle, AlertCircle, Loader, Clock } from 'lucide-react';
+import useDialogFocus from '../hooks/useDialogFocus.js';
+import useSSE from '../hooks/useSSE.js';
+import { decodePdfs, savePdf } from '../utils/chatPdf.js';
+import { useState, useRef, useCallback, useEffect } from 'react';
+import { X, Play, Square, CheckCircle, AlertCircle, Loader, Clock, Download } from 'lucide-react';
 
 /**
  * AgentPanel — Multi-agent orchestration UI.
  * Shows the orchestrator's plan as a visual task list with live progress.
- *
- * Props:
- *   isOpen: boolean
- *   onClose: () => void
  */
 export default function AgentPanel({ isOpen, onClose }) {
   const [query, setQuery] = useState('');
   const [tasks, setTasks] = useState([]);
   const [taskOutputs, setTaskOutputs] = useState({});
   const [finalResult, setFinalResult] = useState('');
-  const [isRunning, setIsRunning] = useState(false);
-  const [progress, setProgress] = useState(0);
-  const abortRef = useRef(null);
+  const [pdfs, setPdfs] = useState([]);
+  const [error, setError] = useState(null);
+  const panelRef = useRef(null);
+  const startBtnRef = useRef(null);
+  const cancelBtnRef = useRef(null);
+  const isRunningRef = useRef(false);
+  const prevRunningRef = useRef(false);
 
-  const runOrchestration = useCallback(async () => {
+  const { startStream, isStreaming: isRunning, close: closeStream, clearError } = useSSE();
+
+  useEffect(() => {
+    const wasRunning = prevRunningRef.current;
+    prevRunningRef.current = isRunning;
+    isRunningRef.current = isRunning;
+    if (wasRunning !== isRunning && (!document.activeElement || document.activeElement === document.body)) {
+      (isRunning ? cancelBtnRef : startBtnRef).current?.focus();
+    }
+  }, [isRunning]);
+
+  useDialogFocus(panelRef, isOpen, onClose);
+
+  const markUnfinishedFailed = useCallback((reason) => {
+    setTasks((prev) =>
+      prev.map((t) =>
+        t.status === 'running' || t.status === 'queued'
+          ? { ...t, status: 'failed', error: reason }
+          : t
+      )
+    );
+  }, []);
+
+  const cancelOrchestration = useCallback(() => {
+    const hadActive = isRunningRef.current;
+    closeStream();
+    if (hadActive) {
+      markUnfinishedFailed('Cancelled');
+    }
+  }, [closeStream, markUnfinishedFailed]);
+
+  // Abort active stream if panel closes
+  useEffect(() => {
+    if (!isOpen) {
+      cancelOrchestration();
+    }
+  }, [isOpen, cancelOrchestration]);
+
+  const runOrchestration = useCallback(() => {
     if (!query.trim() || isRunning) return;
+    setError(null);
+    clearError();
     setTasks([]);
     setTaskOutputs({});
     setFinalResult('');
-    setProgress(0);
-    setIsRunning(true);
+    setPdfs([]);
 
-    const controller = new AbortController();
-    abortRef.current = controller;
-
-    try {
-      const res = await apiFetch('/api/agents/orchestrate', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ query }),
-        signal: controller.signal,
-      });
-
-      if (!res.ok) throw new Error(`HTTP ${res.status}`);
-
-      const reader = res.body.getReader();
-      const decoder = new TextDecoder();
-      let buffer = '';
-
-      while (true) {
-        const { done, value } = await reader.read();
-        if (done) break;
-
-        buffer += decoder.decode(value, { stream: true });
-        const lines = buffer.split('\n');
-        buffer = lines.pop() || '';
-
-        for (const line of lines) {
-          if (!line.startsWith('data: ')) continue;
-          const data = line.slice(6);
-          if (data === '[DONE]') continue;
-
-          try {
-            const event = JSON.parse(data);
-
-            if (event.type === 'plan') {
-              const plannedTasks = (event.tasks || []).map((t, i) => ({
-                ...t,
-                status: 'queued',
-                output: '',
-              }));
-              setTasks(plannedTasks);
-            } else if (event.type === 'task_started') {
-              setTasks((prev) => prev.map((t) =>
-                t.id === event.task_id ? { ...t, status: 'running' } : t
-              ));
-            } else if (event.type === 'task_output') {
-              setTaskOutputs((prev) => ({
-                ...prev,
-                [event.task_id]: (prev[event.task_id] || '') + (event.text || ''),
-              }));
-            } else if (event.type === 'task_completed') {
-              setTasks((prev) => prev.map((t) =>
-                t.id === event.task_id ? { ...t, status: 'done', result: event.result } : t
-              ));
-              setProgress((prev) => prev + 1);
-            } else if (event.type === 'final_result') {
-              setFinalResult(event.text || '');
-            }
-          } catch {}
+    startStream(
+      '/api/agents/orchestrate',
+      { query },
+      (event) => {
+        if (event.type === 'plan') {
+          const plannedTasks = (event.tasks || []).map((t) => ({
+            ...t,
+            status: 'queued',
+            output: '',
+          }));
+          setTasks(plannedTasks);
+        } else if (event.type === 'task_started') {
+          setTasks((prev) =>
+            prev.map((t) => (t.id === event.task_id ? { ...t, status: 'running' } : t))
+          );
+        } else if (event.type === 'task_output') {
+          setTaskOutputs((prev) => ({
+            ...prev,
+            [event.task_id]: (prev[event.task_id] || '') + (event.text || ''),
+          }));
+        } else if (event.type === 'task_completed') {
+          setTasks((prev) =>
+            prev.map((t) =>
+              t.id === event.task_id ? { ...t, status: 'done', result: event.result } : t
+            )
+          );
+          const newPdfs = decodePdfs(event.pdfs);
+          if (newPdfs.length > 0) setPdfs((prev) => [...prev, ...newPdfs]);
+        } else if (event.type === 'task_failed') {
+          setTasks((prev) =>
+            prev.map((t) =>
+              t.id === event.task_id
+                ? { ...t, status: 'failed', error: event.error || 'Task failed' }
+                : t
+            )
+          );
+          if (event.error) setError(String(event.error));
+        } else if (event.type === 'final_result') {
+          setFinalResult(event.text || '');
+        } else if (event.type === 'error' || event.error) {
+          const msg = String(event.error || 'Orchestration failed.');
+          setError(msg);
+          markUnfinishedFailed(msg);
         }
+      },
+      undefined,
+      {
+        mode: 'json',
+        errorFallback: 'Orchestration failed',
+        onError: (msg) => {
+          setError(msg);
+          markUnfinishedFailed(msg);
+        },
       }
-    } catch (err) {
-      if (err.name !== 'AbortError') {
-        console.error('Orchestration error:', err);
-        setFinalResult(`Error: ${err.message}`);
-      }
-    } finally {
-      setIsRunning(false);
-      abortRef.current = null;
-    }
-  }, [query, isRunning]);
-
-  const cancelOrchestration = useCallback(() => {
-    if (abortRef.current) {
-      abortRef.current.abort();
-      setIsRunning(false);
-    }
-  }, []);
+    );
+  }, [query, isRunning, clearError, startStream, markUnfinishedFailed]);
 
   if (!isOpen) return null;
 
   const totalTasks = tasks.length;
-  const completedTasks = tasks.filter((t) => t.status === 'done').length;
+  const completedTasks = tasks.filter((t) => t.status === 'done' || t.status === 'failed').length;
   const progressPct = totalTasks > 0 ? (completedTasks / totalTasks) * 100 : 0;
 
   return (
-    <div className="agent-panel glass-panel animate-slide-in-right">
+    <div
+      ref={panelRef}
+      tabIndex={-1}
+      className="agent-panel animate-slide-in-right"
+      role="dialog"
+      aria-modal="true"
+      aria-labelledby="agent-panel-title"
+    >
       <div className="agent-panel-header">
-        <h2 className="settings-title">Agent Orchestrator</h2>
-        <button onClick={onClose} className="icon-btn" title="Close">
+        <h2 id="agent-panel-title" className="settings-title">Agent Orchestrator</h2>
+        <button type="button" onClick={onClose} className="icon-btn" title="Close" aria-label="Close Agent Orchestrator">
           <X size={20} />
         </button>
       </div>
 
+      {error && (
+        <div className="error-banner" role="alert">
+          <span>{error}</span>
+          <button
+            type="button"
+            className="error-banner-close"
+            onClick={() => setError(null)}
+            aria-label="Dismiss error"
+          >
+            <X size={16} />
+          </button>
+        </div>
+      )}
+
       <div className="settings-body scrollbar-custom">
-        {/* Query Input */}
         <section className="settings-section">
-          <h3 className="settings-section-title">Task Request</h3>
+          <label htmlFor="agent-query-input" className="settings-section-title">Task Request</label>
           <div className="settings-field">
             <textarea
+              id="agent-query-input"
               className="settings-textarea"
               placeholder="Describe a complex task for the AI agents to work on..."
               value={query}
@@ -137,29 +178,51 @@ export default function AgentPanel({ isOpen, onClose }) {
           <div className="agent-controls">
             {!isRunning ? (
               <button
+                ref={startBtnRef}
+                type="button"
                 className="settings-save-btn"
                 onClick={runOrchestration}
                 disabled={!query.trim()}
               >
-                <Play size={16} /> Start Orchestration
+                <Play size={16} aria-hidden="true" /> Start Orchestration
               </button>
             ) : (
-              <button className="settings-save-btn" onClick={cancelOrchestration} style={{ background: 'var(--danger)' }}>
-                <Square size={16} /> Cancel
+              <button
+                ref={cancelBtnRef}
+                type="button"
+                className="stop-btn"
+                onClick={cancelOrchestration}
+              >
+                <Square size={16} aria-hidden="true" /> Cancel
               </button>
             )}
           </div>
+          <p className="settings-hint">
+            Uses 2.2 credits once at least one task finishes (returned on failure). Autonomous code execution requires SANDBOX_ALLOW_LLM_TOOL=true.
+          </p>
         </section>
 
-        {/* Progress Bar */}
+        {isRunning && totalTasks === 0 && (
+          <div className="browser-loading" role="status" aria-live="polite">
+            <Loader size={16} className="spin" />
+            <span>Planning tasks…</span>
+          </div>
+        )}
+
         {totalTasks > 0 && (
-          <div className="agent-progress-bar">
+          <div
+            className="agent-progress-bar"
+            role="progressbar"
+            aria-label="Orchestration task progress"
+            aria-valuenow={completedTasks}
+            aria-valuemin={0}
+            aria-valuemax={totalTasks}
+          >
             <div className="agent-progress-fill" style={{ width: `${progressPct}%` }} />
             <span className="agent-progress-text">{completedTasks}/{totalTasks} tasks</span>
           </div>
         )}
 
-        {/* Task List */}
         {tasks.length > 0 && (
           <section className="settings-section">
             <h3 className="settings-section-title">Execution Plan</h3>
@@ -170,14 +233,20 @@ export default function AgentPanel({ isOpen, onClose }) {
                     <span className="agent-task-name">
                       {task.status === 'running' && <Loader size={12} className="spin" />}
                       {task.status === 'done' && <CheckCircle size={12} />}
+                      {task.status === 'failed' && <AlertCircle size={12} />}
                       {task.status === 'queued' && <Clock size={12} />}
-                      {task.agent} — {task.description}
+                      <span>{task.agent} — {task.description}</span>
                     </span>
                     <span className={`agent-task-status status-${task.status}`}>{task.status}</span>
                   </div>
                   {taskOutputs[task.id] && (
                     <div className="agent-task-output scrollbar-custom">
                       {taskOutputs[task.id].slice(-500)}
+                    </div>
+                  )}
+                  {task.error && task.status === 'failed' && (
+                    <div className="agent-task-output scrollbar-custom">
+                      {task.error}
                     </div>
                   )}
                   {task.result && task.status === 'done' && !taskOutputs[task.id] && (
@@ -191,7 +260,26 @@ export default function AgentPanel({ isOpen, onClose }) {
           </section>
         )}
 
-        {/* Final Result */}
+        {pdfs.length > 0 && (
+          <section className="settings-section">
+            <h3 className="settings-section-title">Documents</h3>
+            <div className="chat-pdf-attachments">
+              {pdfs.map((pdf, index) => (
+                <button
+                  key={index}
+                  type="button"
+                  className="btn btn-ghost chat-pdf-button"
+                  onClick={() => savePdf(pdf, `companion-document-${index + 1}.pdf`)}
+                >
+                  <Download size={16} aria-hidden="true" />
+                  {pdfs.length === 1 ? 'Download PDF' : `Download PDF ${index + 1}`}
+                </button>
+              ))}
+            </div>
+            <p className="settings-hint">Not saved anywhere else. Download before you close this panel or start another task.</p>
+          </section>
+        )}
+
         {finalResult && (
           <section className="settings-section">
             <h3 className="settings-section-title">Final Result</h3>

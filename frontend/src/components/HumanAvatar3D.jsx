@@ -1,7 +1,79 @@
 import { useRef, useState, useEffect, useMemo, Suspense, useCallback, Component } from 'react';
-import { Canvas, useFrame } from '@react-three/fiber';
+import usePrefersReducedMotion from '../hooks/usePrefersReducedMotion.js';
+import { Canvas, useFrame, useThree } from '@react-three/fiber';
 import { OrbitControls, useGLTF, Environment, Lightformer, ContactShadows } from '@react-three/drei';
 import * as THREE from 'three';
+import {
+  applyAvatarPose,
+  captureAvatarRig,
+  classifyAvatarUrl,
+  prepareAvatarModel,
+} from '../utils/avatarModel.js';
+import {
+  ACTION_DURATION_SECONDS,
+  CONTROLLED_MORPHS,
+  EMOTION_POSES,
+  computeActionOffsets,
+  computeSkeletonPose,
+  createSkeletonPoseBuffer,
+  normalizeAction,
+} from '../utils/avatarMotion.js';
+
+// Only dispose what each copy owns: its THREE.Material instances and bone texture.
+// Geometries and textures remain owned by drei's shared useGLTF cache so
+// React.StrictMode and character switches never destroy live GPU buffers.
+function disposeClonedMaterials(root) {
+  if (!root || typeof root.traverse !== 'function') return;
+  root.traverse((child) => {
+    if (child.isSkinnedMesh) child.skeleton?.dispose();
+    if (!child.isMesh || !child.material) return;
+    if (Array.isArray(child.material)) {
+      child.material.forEach((mat) => {
+        if (mat && typeof mat.dispose === 'function') mat.dispose();
+      });
+    } else if (typeof child.material.dispose === 'function') {
+      child.material.dispose();
+    }
+  });
+}
+
+// Outer boundary around <Canvas> so WebGL initialization failure or context loss
+// degrades gracefully instead of crashing the entire application.
+class CanvasErrorBoundary extends Component {
+  constructor(props) {
+    super(props);
+    this.state = { hasError: false };
+  }
+
+  static getDerivedStateFromError() {
+    return { hasError: true };
+  }
+
+  componentDidCatch(error, info) {
+    // eslint-disable-next-line no-console
+    console.error('[CANVAS_ERROR]', error?.message || error, info);
+    if (this.props.onError) this.props.onError(error);
+  }
+
+  handleRetry = () => {
+    this.setState({ hasError: false });
+  };
+
+  render() {
+    if (this.state.hasError) {
+      return (
+        <div className="avatar-error" role="status">
+          <span aria-hidden="true">🎭</span>
+          <p>{this.props.characterName ? `${this.props.characterName} — 3D view unavailable` : '3D view unavailable'}</p>
+          <button type="button" className="avatar-retry-btn" onClick={this.handleRetry}>
+            Retry 3D View
+          </button>
+        </div>
+      );
+    }
+    return this.props.children;
+  }
+}
 
 // Catches errors thrown while loading/parsing the GLB (inside the Canvas tree)
 // so we can log the real reason and fall back to the procedural avatar.
@@ -10,115 +82,79 @@ class GLBErrorBoundary extends Component {
     super(props);
     this.state = { hasError: false };
   }
+
   static getDerivedStateFromError() {
     return { hasError: true };
   }
+
   componentDidCatch(error, info) {
     // eslint-disable-next-line no-console
     console.error('[GLB_ERROR]', error?.message || error, info);
     if (this.props.onError) this.props.onError(error);
   }
+
   render() {
     if (this.state.hasError) return null;
     return this.props.children;
   }
 }
 
-const EMOTION_POSES = {
-  neutral: {},
-  happy: { mouthSmileLeft: 0.7, mouthSmileRight: 0.7, cheekSquintLeft: 0.4, cheekSquintRight: 0.4 },
-  sad: { mouthFrownLeft: 0.6, mouthFrownRight: 0.6, browInnerUp: 0.4 },
-  excited: { mouthSmileLeft: 0.9, mouthSmileRight: 0.9, eyeWideLeft: 0.5, eyeWideRight: 0.5 },
-  thinking: { browInnerUp: 0.3, mouthShrugLower: 0.3, eyeSquintLeft: 0.1 },
-  angry: { browDownLeft: 0.7, browDownRight: 0.7, mouthPressLeft: 0.4, mouthPressRight: 0.4 },
-};
+// A long frame (slow GPU, or returning to a background tab) would push the easing
+// past its target, so faces stretched into spikes. Cap the time one frame covers.
+const MAX_FRAME_SECONDS = 0.1;
 
-// Only these facial morph targets are driven/reset each frame. MPFB GLBs also
-// ship internal macro shape keys (body shape: muscle, cupsize, height, etc.,
-// named like "$md-...") which are exported with non-zero default weights. Those
-// MUST be left untouched, otherwise every character collapses to an identical
-// neutral body. So we explicitly reset only the face morphs we control.
-const CONTROLLED_MORPHS = [
-  'jawOpen',
-  'eyeBlinkLeft', 'eyeBlinkRight',
-  'eyeWideLeft', 'eyeWideRight',
-  'eyeSquintLeft', 'eyeSquintRight',
-  'browInnerUp', 'browDownLeft', 'browDownRight',
-  'mouthSmileLeft', 'mouthSmileRight',
-  'mouthFrownLeft', 'mouthFrownRight',
-  'mouthPressLeft', 'mouthPressRight',
-  'mouthShrugLower',
-  'cheekSquintLeft', 'cheekSquintRight',
-];
+// Runs each one-shot gesture to its end, however slow the frames are. A gesture that
+// arrives while the avatar is paused is skipped rather than played late on resume.
+function useGesture(action, isPaused) {
+  const gestureRef = useRef({ name: null, elapsed: 0 });
+  const isPausedRef = useRef(isPaused);
+  isPausedRef.current = isPaused;
+  const { name, key } = normalizeAction(action);
 
-function GLBAvatar({ url, emotion, amplitudeRef, isStreaming, isPaused }) {
+  useEffect(() => {
+    if (name && !isPausedRef.current) gestureRef.current = { name, elapsed: 0 };
+  }, [name, key]);
+
+  return useCallback((delta) => {
+    const gesture = gestureRef.current;
+    gesture.elapsed += delta;
+    const progress = gesture.elapsed / ACTION_DURATION_SECONDS;
+    return {
+      name: gesture.name,
+      progress,
+      offsets: computeActionOffsets(gesture.name, progress),
+    };
+  }, []);
+}
+
+function GLBAvatar({ url, emotion, action, amplitudeRef, isStreaming, isPaused }) {
   const { scene } = useGLTF(url);
   const groupRef = useRef();
-  const morphRefs = useRef({});
+  const morphMeshesRef = useRef([]);
+  const poseBufferRef = useRef(null);
+  const targetMorphsRef = useRef({});
   const time = useRef(0);
   const blinkTimer = useRef(0);
   const blinkPhase = useRef(0);
   const nextBlink = useRef(2 + Math.random() * 3);
   const currentEmotion = useRef({});
+  const currentEmotionName = useRef(emotion || 'neutral');
+  const quickMorphs = useRef({ jawOpen: 0, eyeBlinkLeft: 0, eyeBlinkRight: 0 });
+  const advanceGesture = useGesture(action, isPaused);
 
-  useEffect(() => {
-    return () => {
-      useGLTF.clear(url);
-      morphRefs.current = {};
-    };
-  }, [url]);
-
-  const cloned = useMemo(() => {
-    const clone = scene.clone(true);
-    clone.traverse((child) => {
-      if (child.isMesh && child.material) {
-        // Properly clone materials, handling arrays (multi-primitive meshes)
-        if (Array.isArray(child.material)) {
-          child.material = child.material.map(m => m.clone());
-        } else {
-          child.material = child.material.clone();
-        }
-      }
-    });
-
-    // ---------------------------------------------------------------------
-    // NORMALIZE SIZE & POSITION. The MPFB GLB is exported at scale=0.1, so the
-    // mesh is only ~0.18 units tall with feet at the origin. With the camera at
-    // [0, 0.8, 5.5] that renders as a near-invisible speck. Wrap the model in a
-    // group, recenter it on the origin and scale it up to a consistent height so
-    // every character frames the same way regardless of their exported size.
-    // ---------------------------------------------------------------------
-    const box = new THREE.Box3().setFromObject(clone);
-    const size = new THREE.Vector3();
-    const center = new THREE.Vector3();
-    box.getSize(size);
-    box.getCenter(center);
-    const maxDim = Math.max(size.x, size.y, size.z) || 1;
-    const targetHeight = 2.8;
-    const scaleFactor = targetHeight / maxDim;
-
-    // Recenter the model so its bounding-box center sits at the origin.
-    clone.position.sub(center);
-
-    const wrapper = new THREE.Group();
-    wrapper.add(clone);
-    wrapper.scale.setScalar(scaleFactor);
-    return wrapper;
+  const { cloned, rig } = useMemo(() => {
+    const copy = prepareAvatarModel(scene);
+    const captured = captureAvatarRig(copy);
+    if (captured.hasRig) {
+      // Ease out of the raw A-pose immediately, even when paused or reduced-motion.
+      applyAvatarPose(captured, computeSkeletonPose({ emotion: 'neutral' }), 1);
+    }
+    return { cloned: copy, rig: captured };
   }, [scene]);
 
   useEffect(() => {
-    // =======================================================================
-    // NOTE FOR NEXT DEVELOPER / BLENDER MCP AGENT:
-    // - The GLB model was exported from MakeHuman/MPFB.
-    // - It contains two major meshes:
-    //   1. "Human" (Node name 'Human', Mesh name 'base'): The main body mesh
-    //      which contains vertex morph targets (hasMorphs = true, 14291 vertices).
-    //   2. "Human.high-poly" (Mesh name 'high-poly'): A helper mesh cage 
-    //      (1072 vertices) that has no morphs.
-    // - ISSUE: In the rendering, the skin mesh (head, face, and arms) of the base mesh
-    //      is invisible or distorted, resulting in a "headless body" render.
-    //      Hiding the 'high-poly' mesh leaves only the animated base mesh visible.
-    // =======================================================================
+    const meshes = [];
+
     cloned.traverse((child) => {
       if (!child.isMesh) return;
 
@@ -129,9 +165,7 @@ function GLBAvatar({ url, emotion, amplitudeRef, isStreaming, isPaused }) {
       }
 
       if (child.morphTargetDictionary) {
-        morphRefs.current[child.uuid] = child;
-        // Body mesh is now mostly exposed skin (face/neck/arms/legs).
-        // Give it a small polygon offset to keep it behind clothes in any overlap.
+        meshes.push(child);
         const applyOffset = (mat) => {
           mat.polygonOffset = true;
           mat.polygonOffsetFactor = 2;
@@ -146,9 +180,8 @@ function GLBAvatar({ url, emotion, amplitudeRef, isStreaming, isPaused }) {
         }
       }
 
-      // Fix material transparency: MPFB exports ALL materials as BLEND, which makes
-      // the body mesh (face/neck/arms/legs) invisible in Three.js. Only hair/eyebrows/
-      // eyelashes actually need transparency. Everything else must be OPAQUE.
+      // Fix material transparency: MPFB exports materials as BLEND, which can make
+      // skin invisible in Three.js. Only hair/eyebrows/eyelashes need transparency.
       if (child.material) {
         const fixMat = (mat) => {
           const n = (mat.name || '').toLowerCase();
@@ -158,37 +191,27 @@ function GLBAvatar({ url, emotion, amplitudeRef, isStreaming, isPaused }) {
             mat.transparent = true;
             mat.alphaTest = 0.5;
             mat.side = THREE.DoubleSide;
-            mat.depthWrite = true;  // still write depth so hair sorts properly
+            mat.depthWrite = true;
           } else {
-            // Force opaque for body, clothes, eyes, teeth, shoes
             mat.transparent = false;
             mat.alphaTest = 0;
             mat.opacity = 1.0;
             mat.depthWrite = true;
             mat.side = THREE.FrontSide;
-            // Clear any blend mode artifacts
             mat.blending = THREE.NormalBlending;
           }
 
-          // -----------------------------------------------------------------
-          // VISUAL QUALITY: the MPFB GLB ships flat solid-colour materials with
-          // NO textures. To avoid the "grey clay mannequin" look we tune how
-          // each material responds to the image-based lighting (Environment),
-          // and add subtle realism (soft skin, glossy eyes, matte clothes).
-          // -----------------------------------------------------------------
           if ('envMapIntensity' in mat) {
             if (n.includes('skin') || n.includes('lips')) {
               mat.envMapIntensity = 0.5;
               mat.roughness = Math.min(mat.roughness ?? 0.6, 0.62);
             } else if (n.includes('eye')) {
-              // Glossy, reflective eyes catch a highlight and read as "alive".
               mat.envMapIntensity = 1.4;
               mat.roughness = 0.12;
             } else if (n.includes('hair')) {
               mat.envMapIntensity = 0.7;
               mat.roughness = 0.4;
             } else {
-              // Clothes / shoes: gentle sheen.
               mat.envMapIntensity = 0.85;
             }
           }
@@ -201,19 +224,59 @@ function GLBAvatar({ url, emotion, amplitudeRef, isStreaming, isPaused }) {
         }
       }
     });
+    morphMeshesRef.current = meshes;
+
+    return () => {
+      disposeClonedMaterials(cloned);
+      morphMeshesRef.current = [];
+    };
   }, [cloned]);
 
   useEffect(() => {
+    currentEmotionName.current = emotion || 'neutral';
     currentEmotion.current = EMOTION_POSES[emotion] || EMOTION_POSES.neutral;
   }, [emotion]);
 
-  useFrame((_, delta) => {
+  useFrame((_, elapsed) => {
+    const delta = Math.min(elapsed, MAX_FRAME_SECONDS);
     if (isPaused || !groupRef.current) return;
     time.current += delta;
 
-    groupRef.current.scale.set(1, 1 + Math.sin(time.current * 1.5) * 0.015, 1);
-    groupRef.current.rotation.z = Math.sin(time.current * 0.4) * 0.02;
-    groupRef.current.rotation.y = Math.sin(time.current * 0.2) * 0.05;
+    const amp = amplitudeRef?.current || 0;
+    const { name: actionName, progress: actionProgress, offsets: actionOffsets } = advanceGesture(delta);
+
+    if (rig.hasRig) {
+      if (!poseBufferRef.current) {
+        poseBufferRef.current = createSkeletonPoseBuffer();
+      }
+      const skeletonPose = computeSkeletonPose(
+        {
+          time: time.current,
+          emotion: currentEmotionName.current,
+          actionName,
+          actionProgress,
+          isStreaming,
+          amplitude: amp,
+        },
+        poseBufferRef.current,
+      );
+      applyAvatarPose(rig, skeletonPose, Math.min(1, delta * 10));
+
+      // Keep the body grounded: breathing and gestures live in the spine, head, arms, and hands.
+      groupRef.current.scale.set(1, 1, 1);
+      groupRef.current.position.y = actionOffsets.posY;
+      groupRef.current.rotation.x = 0;
+      groupRef.current.rotation.z = Math.sin(time.current * 0.4) * 0.01;
+      groupRef.current.rotation.y =
+        Math.sin(time.current * 0.2) * 0.04 + (actionName === 'spin' ? actionOffsets.rotY : 0);
+    } else {
+      const baseScaleY = 1 + Math.sin(time.current * 1.5) * 0.015 + actionOffsets.scaleBoost;
+      groupRef.current.scale.set(1 + actionOffsets.scaleBoost * 0.5, baseScaleY, 1 + actionOffsets.scaleBoost * 0.5);
+      groupRef.current.position.y = actionOffsets.posY;
+      groupRef.current.rotation.x = actionOffsets.rotX;
+      groupRef.current.rotation.z = Math.sin(time.current * 0.4) * 0.02 + actionOffsets.rotZ;
+      groupRef.current.rotation.y = Math.sin(time.current * 0.2) * 0.05 + actionOffsets.rotY;
+    }
 
     // Blink
     blinkTimer.current += delta;
@@ -232,36 +295,60 @@ function GLBAvatar({ url, emotion, amplitudeRef, isStreaming, isPaused }) {
       if (eyeBlink <= 0) { blinkPhase.current = 0; blinkTimer.current = 0; nextBlink.current = 2 + Math.random() * 4; }
     }
 
-    const amp = amplitudeRef?.current || 0;
-    const targetMorphs = {
-      ...currentEmotion.current,
-      jawOpen: Math.max(amp * 0.8, currentEmotion.current.jawOpen || 0),
-      eyeBlinkLeft: eyeBlink,
-      eyeBlinkRight: eyeBlink,
-    };
+    const pose = currentEmotion.current;
+    const targetMorphs = targetMorphsRef.current;
+    for (const key in targetMorphs) {
+      delete targetMorphs[key];
+    }
+    for (const key in pose) {
+      targetMorphs[key] = pose[key];
+    }
+    if (actionOffsets.morphBoost) {
+      const boostMap = actionOffsets.morphBoost;
+      for (const morphName in boostMap) {
+        targetMorphs[morphName] = Math.min(1, (targetMorphs[morphName] || 0) + boostMap[morphName]);
+      }
+    }
     if (isStreaming) {
       targetMorphs.eyeSquintLeft = 0.15;
       targetMorphs.eyeSquintRight = 0.15;
       targetMorphs.browInnerUp = 0.2;
     }
 
-    Object.values(morphRefs.current).forEach((mesh) => {
-      if (!mesh.morphTargetDictionary || !mesh.morphTargetInfluences) return;
+    // Speech and blinks are over before the slow easing below gets there, which left the
+    // mouth nearly shut and the eyes half open, so these three are followed closely.
+    const quick = quickMorphs.current;
+    const jawAlpha = Math.min(1, delta * 18);
+    const blinkAlpha = Math.min(1, delta * 8);
+    quick.jawOpen = THREE.MathUtils.lerp(quick.jawOpen, Math.max(amp * 0.8, pose.jawOpen || 0), jawAlpha);
+    quick.eyeBlinkLeft = THREE.MathUtils.lerp(quick.eyeBlinkLeft, pose.eyeBlinkLeft || 0, blinkAlpha);
+    quick.eyeBlinkRight = THREE.MathUtils.lerp(quick.eyeBlinkRight, pose.eyeBlinkRight || 0, blinkAlpha);
+
+    const meshes = morphMeshesRef.current;
+    for (let m = 0; m < meshes.length; m += 1) {
+      const mesh = meshes[m];
       const dict = mesh.morphTargetDictionary;
-      // Reset ONLY the face morphs we control; leave MPFB body-shape morphs alone.
-      for (const name of CONTROLLED_MORPHS) {
-        const idx = dict[name];
+      const influences = mesh.morphTargetInfluences;
+      if (!dict || !influences) continue;
+      for (let i = 0; i < CONTROLLED_MORPHS.length; i += 1) {
+        const idx = dict[CONTROLLED_MORPHS[i]];
         if (idx !== undefined) {
-          mesh.morphTargetInfluences[idx] = THREE.MathUtils.lerp(mesh.morphTargetInfluences[idx] || 0, 0, delta * 5);
+          influences[idx] = THREE.MathUtils.lerp(influences[idx] || 0, 0, delta * 5);
         }
       }
-      for (const [name, value] of Object.entries(targetMorphs)) {
+      for (const name in targetMorphs) {
         const idx = dict[name];
         if (idx !== undefined) {
-          mesh.morphTargetInfluences[idx] = THREE.MathUtils.lerp(mesh.morphTargetInfluences[idx] || 0, value, delta * 8);
+          influences[idx] = THREE.MathUtils.lerp(influences[idx] || 0, targetMorphs[name], delta * 8);
         }
       }
-    });
+      const jawIdx = dict.jawOpen;
+      if (jawIdx !== undefined) influences[jawIdx] = quick.jawOpen;
+      const blIdx = dict.eyeBlinkLeft;
+      if (blIdx !== undefined) influences[blIdx] = Math.max(quick.eyeBlinkLeft, eyeBlink);
+      const brIdx = dict.eyeBlinkRight;
+      if (brIdx !== undefined) influences[brIdx] = Math.max(quick.eyeBlinkRight, eyeBlink);
+    }
   });
 
   return (
@@ -271,7 +358,7 @@ function GLBAvatar({ url, emotion, amplitudeRef, isStreaming, isPaused }) {
   );
 }
 
-function ProceduralAvatar({ emotion, amplitudeRef, isStreaming, isPaused }) {
+function ProceduralAvatar({ emotion, action, amplitudeRef, isStreaming, isPaused }) {
   const groupRef = useRef();
   const bodyRef = useRef();
   const mouthRef = useRef();
@@ -281,10 +368,13 @@ function ProceduralAvatar({ emotion, amplitudeRef, isStreaming, isPaused }) {
   const blinkTimer = useRef(0);
   const blinkPhase = useRef(0);
   const nextBlink = useRef(2 + Math.random() * 3);
+  const advanceGesture = useGesture(action, isPaused);
 
   const colors = {
     neutral: { emissive: '#6366f1', glow: '#818cf8' },
     happy: { emissive: '#10b981', glow: '#34d399' },
+    warm: { emissive: '#f472b6', glow: '#f9a8d4' },
+    playful: { emissive: '#ec4899', glow: '#f472b6' },
     excited: { emissive: '#f59e0b', glow: '#fbbf24' },
     sad: { emissive: '#3b82f6', glow: '#60a5fa' },
     thinking: { emissive: '#8b5cf6', glow: '#a78bfa' },
@@ -294,16 +384,21 @@ function ProceduralAvatar({ emotion, amplitudeRef, isStreaming, isPaused }) {
   const targetEmissive = useMemo(() => new THREE.Color(colors.emissive), [colors.emissive]);
   const currentEmissive = useMemo(() => new THREE.Color(colors.emissive), []);
 
-  useFrame((_, delta) => {
+  useFrame((_, elapsed) => {
+    const delta = Math.min(elapsed, MAX_FRAME_SECONDS);
     if (isPaused) return;
     time.current += delta;
     if (!groupRef.current) return;
 
-    groupRef.current.position.y = Math.sin(time.current * 1.5) * 0.08;
-    groupRef.current.rotation.y = Math.sin(time.current * 0.3) * 0.15;
+    const { offsets: actionOffsets } = advanceGesture(delta);
+
+    groupRef.current.position.y = Math.sin(time.current * 1.5) * 0.08 + actionOffsets.posY;
+    groupRef.current.rotation.x = actionOffsets.rotX;
+    groupRef.current.rotation.z = actionOffsets.rotZ;
+    groupRef.current.rotation.y = Math.sin(time.current * 0.3) * 0.15 + actionOffsets.rotY;
 
     if (bodyRef.current) {
-      const breathe = 1 + Math.sin(time.current * 2) * 0.02;
+      const breathe = 1 + Math.sin(time.current * 2) * 0.02 + actionOffsets.scaleBoost;
       bodyRef.current.scale.set(breathe, breathe * 1.01, breathe);
       currentEmissive.lerp(targetEmissive, delta * 3);
       bodyRef.current.material.emissive.copy(currentEmissive);
@@ -358,18 +453,89 @@ function ProceduralAvatar({ emotion, amplitudeRef, isStreaming, isPaused }) {
   );
 }
 
-export default function HumanAvatar3D({
-  avatarUrl = null, emotion = 'neutral', amplitudeRef,
-  isStreaming = false, isPaused = false, characterName,
-  clothingStyle = 'casual', clothingDescription = '', bodyType = 'athletic',
-}) {
-  const [hasError, setHasError] = useState(false);
-  const [useFallback, setUseFallback] = useState(false);
+// Below this height, in pixels, a view only has room for a head and shoulders.
+const SMALL_VIEW_HEIGHT = 240;
+
+/**
+ * Camera and orbit controls. With `closeUp` the avatar is framed from the waist up, or head
+ * and shoulders in a small view, and keeps facing you so its expressions can be read.
+ * Otherwise it is the slowly turning full-body view.
+ */
+function AvatarCamera({ closeUp, stageMode, isGlb, isPaused }) {
+  const camera = useThree((state) => state.camera);
+  const invalidate = useThree((state) => state.invalidate);
+  const isSmall = useThree((state) => state.size.height < SMALL_VIEW_HEIGHT);
+  const isNarrowPortrait = useThree(
+    (state) => state.size.width < 520 && state.size.height > state.size.width
+  );
+  let [targetY, distance] = [0.8, 5.5];
+  if (stageMode) {
+    // Frame chest/waist-up above the bottom floating captions bar and face forward.
+    if (isGlb) {
+      [targetY, distance] = isNarrowPortrait ? [0.64, 4.45] : [0.62, 3.15];
+    } else {
+      [targetY, distance] = isNarrowPortrait ? [-0.1, 4.8] : [-0.15, 4.35];
+    }
+  } else if (closeUp) {
+    [targetY, distance] = isSmall ? [1.15, 1.5] : [0.8, 3.4];
+  }
 
   useEffect(() => {
-    setHasError(false);
+    camera.position.set(0, targetY, distance);
+    invalidate();
+  }, [camera, invalidate, targetY, distance]);
+
+  return (
+    <OrbitControls
+      enableZoom={true}
+      enablePan={true}
+      target={[0, targetY, 0]}
+      autoRotate={!isPaused && !closeUp && !(stageMode && isGlb)}
+      autoRotateSpeed={0.3}
+      minPolarAngle={Math.PI / 6}
+      maxPolarAngle={Math.PI / 1.4}
+      minDistance={1.5}
+      maxDistance={10}
+      enableDamping={true}
+      dampingFactor={0.05}
+      mouseButtons={{
+        LEFT: THREE.MOUSE.ROTATE,
+        MIDDLE: THREE.MOUSE.DOLLY,
+        RIGHT: THREE.MOUSE.PAN,
+      }}
+    />
+  );
+}
+
+export default function HumanAvatar3D({
+  avatarUrl = null, emotion = 'neutral', action = null, amplitudeRef,
+  isStreaming = false, isPaused = false, isCompanion = false, stageMode = false, characterName,
+}) {
+  const [useFallback, setUseFallback] = useState(false);
+  const [webglLost, setWebglLost] = useState(false);
+  const prefersReducedMotion = usePrefersReducedMotion();
+  const canvasElRef = useRef(null);
+  const contextLostHandlerRef = useRef(null);
+  const contextRestoredHandlerRef = useRef(null);
+
+  const detachCanvasListeners = useCallback(() => {
+    if (canvasElRef.current) {
+      if (contextLostHandlerRef.current) {
+        canvasElRef.current.removeEventListener('webglcontextlost', contextLostHandlerRef.current);
+      }
+      if (contextRestoredHandlerRef.current) {
+        canvasElRef.current.removeEventListener('webglcontextrestored', contextRestoredHandlerRef.current);
+      }
+      canvasElRef.current = null;
+    }
+  }, []);
+
+  useEffect(() => {
     setUseFallback(false);
+    setWebglLost(false);
   }, [avatarUrl]);
+
+  useEffect(() => detachCanvasListeners, [detachCanvasListeners]);
 
   const handleError = useCallback((e) => {
     const msg = e?.message || e?.error?.message || (typeof e === 'string' ? e : '') || '(no error object)';
@@ -378,52 +544,65 @@ export default function HumanAvatar3D({
     setUseFallback(true);
   }, []);
 
-  const effectiveUrl = (hasError || useFallback) ? null : avatarUrl;
-  if (effectiveUrl && !window.__GLOBAL_CACHE_BUSTS) {
-    window.__GLOBAL_CACHE_BUSTS = {};
-  }
-  if (effectiveUrl && !window.__GLOBAL_CACHE_BUSTS[effectiveUrl]) {
-    window.__GLOBAL_CACHE_BUSTS[effectiveUrl] = Date.now();
-  }
-  const cacheBust = effectiveUrl ? window.__GLOBAL_CACHE_BUSTS[effectiveUrl] : null;
+  const handleCanvasCreated = useCallback(({ gl }) => {
+    const el = gl?.domElement;
+    if (!el) return;
+    detachCanvasListeners();
+    canvasElRef.current = el;
+    contextLostHandlerRef.current = (event) => {
+      event.preventDefault();
+      setWebglLost(true);
+    };
+    contextRestoredHandlerRef.current = () => {
+      setWebglLost(false);
+    };
+    el.addEventListener('webglcontextlost', contextLostHandlerRef.current);
+    el.addEventListener('webglcontextrestored', contextRestoredHandlerRef.current);
+  }, [detachCanvasListeners]);
 
-  const cacheBustedUrl = effectiveUrl ? `${effectiveUrl}?v=${cacheBust}` : null;
+  const effectiveUrl = useFallback ? null : avatarUrl;
+  const effectivePaused = isPaused || prefersReducedMotion;
 
-  const isGlbUrl = !!(effectiveUrl && (effectiveUrl.endsWith('.glb') || effectiveUrl.includes('.glb')));
-  // NOTE: GLB must take priority. 3D avatar URLs live under "/avatars/*.glb", so the
-  // generic "/avatars/" substring check below would otherwise (incorrectly) treat the
-  // GLB as a 2D portrait image and render a broken <img>. Exclude GLBs explicitly.
-  const isImageUrl = !isGlbUrl && !!(effectiveUrl && (effectiveUrl.endsWith('.png') || effectiveUrl.endsWith('.jpg') || effectiveUrl.endsWith('.jpeg') || effectiveUrl.includes('/avatars/')));
+  const avatarKind = classifyAvatarUrl(effectiveUrl);
+  const isGlbUrl = avatarKind === 'glb';
+  const isImageUrl = avatarKind === 'image';
 
+  useEffect(() => {
+    if (isImageUrl || webglLost) {
+      detachCanvasListeners();
+    }
+  }, [isImageUrl, webglLost, detachCanvasListeners]);
 
-
-  // If character has a 2D image avatar, show portrait mode
   if (isImageUrl) {
     const emotionColors = {
       neutral: 'var(--accent-primary)',
       happy: 'var(--success)',
+      warm: '#f472b6',
+      playful: '#ec4899',
       excited: '#f59e0b',
       sad: '#6366f1',
       angry: 'var(--danger)',
       thinking: 'var(--accent-secondary)',
     };
     const glowColor = emotionColors[emotion] || emotionColors.neutral;
+    const activeActionName = normalizeAction(action).name;
 
     return (
       <div className="avatar-canvas-wrapper">
         <div
-          className={`avatar-portrait ${isStreaming ? 'avatar-portrait-streaming' : ''}`}
+          className={`avatar-portrait ${stageMode ? 'avatar-portrait-stage' : ''} ${isStreaming ? 'avatar-portrait-streaming' : ''} ${effectivePaused ? 'avatar-portrait-paused' : ''}`}
+          data-avatar-action={activeActionName || undefined}
           style={{ '--avatar-glow-color': glowColor }}
         >
           <div className="avatar-portrait-ring" />
           <img
             src={effectiveUrl}
-            alt="Character avatar"
+            alt={characterName ? `${characterName} avatar` : 'Character avatar'}
             className="avatar-portrait-img"
             onError={handleError}
           />
           {isStreaming && (
-            <div className="avatar-portrait-thinking">
+            <div className="avatar-portrait-thinking" aria-hidden="true">
               <span /><span /><span />
             </div>
           )}
@@ -432,93 +611,96 @@ export default function HumanAvatar3D({
     );
   }
 
+  if (webglLost) {
+    return (
+      <div className="avatar-canvas-wrapper">
+        <div className="avatar-error" role="status">
+          <span aria-hidden="true">🎭</span>
+          <p>{characterName ? `${characterName} — WebGL context lost` : 'WebGL context lost'}</p>
+          <button type="button" className="avatar-retry-btn" onClick={() => setWebglLost(false)}>
+            Retry 3D View
+          </button>
+        </div>
+      </div>
+    );
+  }
+
   return (
     <div className="avatar-canvas-wrapper" onContextMenu={(e) => e.preventDefault()}>
-      <Canvas
-        camera={{ position: [0, 0.8, 5.5], fov: 35 }}
-        gl={{
-          antialias: true,
-          alpha: true,
-          powerPreference: 'high-performance',
-          toneMapping: THREE.ACESFilmicToneMapping,
-          toneMappingExposure: 1.15,
-          outputColorSpace: THREE.SRGBColorSpace,
-        }}
-        dpr={[1, 2]}
-        onError={handleError}
-        style={{ width: '100%', height: '100%' }}
-      >
-        {/* Soft three-point lighting: warm key, cool fill, bright rim for separation */}
-        <ambientLight intensity={0.3} />
-        <directionalLight position={[3, 5, 4]} intensity={1.5} color="#fff4e6" />
-        <directionalLight position={[-4, 2, 2]} intensity={0.5} color="#bcd2ff" />
-        <directionalLight position={[0, 3, -5]} intensity={0.9} color="#ffffff" />
+      <CanvasErrorBoundary characterName={characterName}>
+        <Canvas
+          frameloop={effectivePaused ? 'demand' : 'always'}
+          camera={{ position: [0, 0.8, 5.5], fov: 35 }}
+          gl={{
+            antialias: true,
+            alpha: true,
+            powerPreference: 'high-performance',
+            toneMapping: THREE.ACESFilmicToneMapping,
+            toneMappingExposure: 1.15,
+            outputColorSpace: THREE.SRGBColorSpace,
+          }}
+          dpr={[1, 2]}
+          onCreated={handleCanvasCreated}
+          onError={handleError}
+          style={{ width: '100%', height: '100%' }}
+        >
+          <ambientLight intensity={0.3} />
+          <directionalLight position={[3, 5, 4]} intensity={1.5} color="#fff4e6" />
+          <directionalLight position={[-4, 2, 2]} intensity={0.5} color="#bcd2ff" />
+          <directionalLight position={[0, 3, -5]} intensity={0.9} color="#ffffff" />
 
-        {/* In-memory studio HDRI — realistic image-based lighting with NO external
-            CDN fetch (critical for a self-hosted/offline deployment). This is what
-            turns the flat solid-colour materials into believable surfaces. */}
-        <Environment resolution={256} frames={1}>
-          <Lightformer form="rect" intensity={2.2} position={[0, 3, 3]} scale={[9, 4, 1]} color="#ffffff" />
-          <Lightformer form="rect" intensity={1.0} position={[-5, 1, 2]} scale={[4, 5, 1]} color="#cfe0ff" />
-          <Lightformer form="rect" intensity={1.0} position={[5, 1, -3]} scale={[4, 5, 1]} color="#ffe8cc" />
-          <Lightformer form="ring" intensity={0.5} position={[0, -2, 4]} scale={3} color="#ffffff" />
-        </Environment>
+          <Environment resolution={256} frames={1}>
+            <Lightformer form="rect" intensity={2.2} position={[0, 3, 3]} scale={[9, 4, 1]} color="#ffffff" />
+            <Lightformer form="rect" intensity={1.0} position={[-5, 1, 2]} scale={[4, 5, 1]} color="#cfe0ff" />
+            <Lightformer form="rect" intensity={1.0} position={[5, 1, -3]} scale={[4, 5, 1]} color="#ffe8cc" />
+            <Lightformer form="ring" intensity={0.5} position={[0, -2, 4]} scale={3} color="#ffffff" />
+          </Environment>
 
-        <Suspense fallback={null}>
-          {isGlbUrl ? (
-            <GLBErrorBoundary onError={handleError}>
-              <GLBAvatar
-                key={cacheBustedUrl}
-                url={cacheBustedUrl}
+          <Suspense fallback={null}>
+            {isGlbUrl ? (
+              <GLBErrorBoundary onError={handleError}>
+                <GLBAvatar
+                  key={effectiveUrl}
+                  url={effectiveUrl}
+                  emotion={emotion}
+                  action={action}
+                  amplitudeRef={amplitudeRef}
+                  isStreaming={isStreaming}
+                  isPaused={effectivePaused}
+                />
+              </GLBErrorBoundary>
+            ) : (
+              <ProceduralAvatar
                 emotion={emotion}
+                action={action}
                 amplitudeRef={amplitudeRef}
                 isStreaming={isStreaming}
-                isPaused={isPaused}
+                isPaused={effectivePaused}
               />
-            </GLBErrorBoundary>
-          ) : (
-            <ProceduralAvatar
-              emotion={emotion}
-              amplitudeRef={amplitudeRef}
-              isStreaming={isStreaming}
-              isPaused={isPaused}
+            )}
+          </Suspense>
+
+          {isGlbUrl && (
+            <ContactShadows
+              position={[0, -1.45, 0]}
+              opacity={0.35}
+              scale={7}
+              blur={2.8}
+              far={4}
+              resolution={512}
+              frames={1}
+              color="#000000"
             />
           )}
-        </Suspense>
 
-        {/* Grounding contact shadow so the figure doesn't appear to float */}
-        {isGlbUrl && (
-          <ContactShadows
-            position={[0, -1.45, 0]}
-            opacity={0.35}
-            scale={7}
-            blur={2.8}
-            far={4}
-            resolution={512}
-            color="#000000"
+          <AvatarCamera
+            closeUp={isCompanion && isGlbUrl}
+            stageMode={stageMode}
+            isGlb={isGlbUrl}
+            isPaused={effectivePaused}
           />
-        )}
-
-        <OrbitControls
-          enableZoom={true}
-          enablePan={true}
-          target={[0, 0.8, 0]}
-          autoRotate={!isPaused}
-          autoRotateSpeed={0.3}
-          minPolarAngle={Math.PI / 6}
-          maxPolarAngle={Math.PI / 1.4}
-          minDistance={1.5}
-          maxDistance={10}
-          enableDamping={true}
-          dampingFactor={0.05}
-          mouseButtons={{
-            LEFT: THREE.MOUSE.ROTATE,
-            MIDDLE: THREE.MOUSE.DOLLY,
-            RIGHT: THREE.MOUSE.PAN,
-          }}
-        />
-      </Canvas>
+        </Canvas>
+      </CanvasErrorBoundary>
     </div>
   );
 }
-

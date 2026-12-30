@@ -1,43 +1,95 @@
 import { apiFetch } from '../api.js';
-import { useEffect, useState, useCallback } from 'react';
-import { Menu, Settings, Cpu, Bot, Puzzle, Globe, Bitcoin } from 'lucide-react';
+import { useEffect, useRef, useState } from 'react';
+import { Menu, Settings, Cpu, Bot, FileSearch, Puzzle, Globe, Bitcoin } from 'lucide-react';
 
 export default function StatusBar({
   character,
   health,
   onHealthUpdate,
+  sidebarOpen = false,
   onToggleSidebar,
   onOpenSettings,
   onOpenAgents,
+  onOpenResearch,
   onOpenSkills,
   onOpenBrowser,
   onOpenPayments,
   user,
   onLogout,
 }) {
-  const [isOnline, setIsOnline] = useState(true);
+  const [isOnline, setIsOnline] = useState(null);
+  const prevOnlineRef = useRef(null);
 
-  // Poll health endpoint
+  // Visibility-aware health polling with abort on unmount
   useEffect(() => {
+    let mounted = true;
+    let activeController = null;
+
     const checkHealth = async () => {
+      if (!mounted || document.hidden) return;
+      if (activeController) activeController.abort();
+      const controller = new AbortController();
+      activeController = controller;
+
       try {
-        const res = await apiFetch('/api/health');
+        const res = await apiFetch('/api/health', { signal: controller.signal });
+        if (!mounted || controller.signal.aborted) return;
+        const requestId = res.headers?.get?.('x-request-id') || '';
         if (res.ok) {
           const data = await res.json();
           onHealthUpdate(data);
+          prevOnlineRef.current = true;
           setIsOnline(true);
         } else {
+          let detail = '';
+          try {
+            const payload = await res.json();
+            if (payload && typeof payload === 'object') {
+              detail = ` db=${payload.database_status || '?'} chroma=${payload.chromadb_status || '?'}`;
+            }
+          } catch {
+            // Non-JSON 5xx gateway error
+          }
+          if (prevOnlineRef.current !== false) {
+            console.warn(
+              `Health check degraded (HTTP ${res.status}${detail}${requestId ? ` request_id=${requestId}` : ''})`
+            );
+          }
+          prevOnlineRef.current = false;
           setIsOnline(false);
+          onHealthUpdate(null);
         }
-      } catch {
+      } catch (err) {
+        if (err.name === 'AbortError' || !mounted) return;
+        if (prevOnlineRef.current !== false) {
+          console.warn(`Health check failed (network error): ${err.message || err}`);
+        }
+        prevOnlineRef.current = false;
         setIsOnline(false);
         onHealthUpdate(null);
+      } finally {
+        if (activeController === controller) activeController = null;
+      }
+    };
+
+    const handleVisibilityChange = () => {
+      if (!document.hidden) {
+        checkHealth();
       }
     };
 
     checkHealth();
-    const interval = setInterval(checkHealth, 30000);
-    return () => clearInterval(interval);
+    const interval = setInterval(() => {
+      if (!document.hidden) checkHealth();
+    }, 30000);
+    document.addEventListener('visibilitychange', handleVisibilityChange);
+
+    return () => {
+      mounted = false;
+      clearInterval(interval);
+      document.removeEventListener('visibilitychange', handleVisibilityChange);
+      if (activeController) activeController.abort();
+    };
   }, [onHealthUpdate]);
 
   const gpuStatus = health?.gpu_available ? 'GPU' : health ? 'CPU' : null;
@@ -46,20 +98,28 @@ export default function StatusBar({
     <div className="status-bar">
       <div className="status-bar-left">
         <button
+          type="button"
           className="hamburger-btn"
           onClick={onToggleSidebar}
           aria-label="Toggle sidebar"
+          aria-expanded={sidebarOpen}
+          aria-controls="app-sidebar"
         >
           <Menu size={20} />
         </button>
 
-        <div className="status-item">
+        <div className="status-item" role="status" aria-live="polite">
           <span
             className={`status-dot ${
-              isOnline ? 'status-dot-online' : 'status-dot-offline'
+              isOnline === true
+                ? 'status-dot-online'
+                : isOnline === false
+                  ? 'status-dot-offline'
+                  : 'status-dot-pending'
             }`}
+            aria-hidden="true"
           />
-          {isOnline ? 'Connected' : 'Offline'}
+          {isOnline === null ? 'Checking…' : isOnline ? 'Connected' : 'Offline'}
         </div>
 
         {gpuStatus && (
@@ -75,13 +135,20 @@ export default function StatusBar({
           <span className="status-character-name">{character.name}</span>
         )}
 
-        {user && <button className="btn-icon-sm btn-ghost" onClick={onLogout} title="Sign out">
-          Sign out
-        </button>}
+        {user && (
+          <button
+            type="button"
+            className="status-signout-btn"
+            onClick={onLogout}
+            title="Sign out"
+          >
+            Sign out
+          </button>
+        )}
 
-        {/* Phase 3: Agent Orchestrator */}
         {onOpenAgents && (
           <button
+            type="button"
             className="btn-icon-sm btn-ghost"
             onClick={onOpenAgents}
             aria-label="Agents"
@@ -91,9 +158,21 @@ export default function StatusBar({
           </button>
         )}
 
-        {/* Phase 3: Skills */}
+        {onOpenResearch && (
+          <button
+            type="button"
+            className="btn-icon-sm btn-ghost"
+            onClick={onOpenResearch}
+            aria-label="Research"
+            title="Deep Research"
+          >
+            <FileSearch size={18} />
+          </button>
+        )}
+
         {onOpenSkills && (
           <button
+            type="button"
             className="btn-icon-sm btn-ghost"
             onClick={onOpenSkills}
             aria-label="Skills"
@@ -103,9 +182,9 @@ export default function StatusBar({
           </button>
         )}
 
-        {/* Phase 3: Browser */}
         {onOpenBrowser && (
           <button
+            type="button"
             className="btn-icon-sm btn-ghost"
             onClick={onOpenBrowser}
             aria-label="Browser"
@@ -115,22 +194,24 @@ export default function StatusBar({
           </button>
         )}
 
-        {/* Phase 4: Payments */}
         {onOpenPayments && (
           <button
+            type="button"
             className="btn-icon-sm btn-ghost"
             onClick={onOpenPayments}
             aria-label="Payments"
-            title="Subscription & Payments"
+            title="Credits & Payments"
           >
             <Bitcoin size={18} />
           </button>
         )}
 
         <button
+          type="button"
           className="btn-icon-sm btn-ghost"
           onClick={onOpenSettings}
           aria-label="Settings"
+          title="Settings"
         >
           <Settings size={18} />
         </button>
