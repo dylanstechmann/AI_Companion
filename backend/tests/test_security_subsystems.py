@@ -81,15 +81,31 @@ class CodeSandboxSecurityTests(unittest.TestCase):
         if os.name == "posix":
             self.assertTrue(pid_file.exists(), "Child script must have written grandchild PID before timeout")
             grandchild_pid = int(pid_file.read_text().strip())
+
+            def _is_alive_non_zombie(pid: int) -> bool:
+                try:
+                    os.kill(pid, 0)
+                except ProcessLookupError:
+                    return False
+                # Minimal containers without a PID-1 reaper leave SIGKILLed orphans in /proc as zombies (State: Z).
+                if Path("/proc").is_dir():
+                    try:
+                        for line in Path(f"/proc/{pid}/status").read_text(encoding="utf-8").splitlines():
+                            if line.startswith("State:"):
+                                return line.split()[1] != "Z"
+                    except FileNotFoundError:
+                        return False
+                    except OSError:
+                        pass
+                return True
+
             deadline = time.monotonic() + 2.0
             alive = True
             while time.monotonic() < deadline:
-                try:
-                    os.kill(grandchild_pid, 0)
-                    time.sleep(0.05)
-                except ProcessLookupError:
+                if not _is_alive_non_zombie(grandchild_pid):
                     alive = False
                     break
+                time.sleep(0.05)
             self.assertFalse(alive, f"Grandchild PID {grandchild_pid} survived killpg!")
 
     def test_sandbox_caps_large_output_on_normal_exit_and_cleans_per_run_temp_dir(self):
