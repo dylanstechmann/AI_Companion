@@ -1,0 +1,28 @@
+{
+  "name": "video_clip",
+  "description": "Makes short video clips with a text-to-video model on fal.ai. Needs FAL_KEY and MEDIA_VIDEO_MODEL.",
+  "functions": [
+    {
+      "name": "start_video_clip",
+      "description": "Start making a short video clip. Every clip costs the user money, so call this only when they ask for a video. A clip takes minutes: say that it has started and that they can ask for it later.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "prompt": {
+            "type": "string",
+            "description": "What the clip shows: subject, action, place, light, and camera."
+          }
+        },
+        "required": ["prompt"]
+      }
+    },
+    {
+      "name": "check_video_clips",
+      "description": "Look up the most recent video clips, newest first. Give the link of a finished clip exactly as returned.",
+      "parameters": {
+        "type": "object",
+        "properties": {}
+      }
+    }
+  ]
+}
