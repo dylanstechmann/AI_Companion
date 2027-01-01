@@ -52,13 +52,6 @@ export default function AgentPanel({ isOpen, onClose }) {
     }
   }, [closeStream, markUnfinishedFailed]);
 
-  // Abort active stream if panel closes
-  useEffect(() => {
-    if (!isOpen) {
-      cancelOrchestration();
-    }
-  }, [isOpen, cancelOrchestration]);
-
   const runOrchestration = useCallback(() => {
     if (!query.trim() || isRunning) return;
     setError(null);
@@ -200,6 +193,9 @@ export default function AgentPanel({ isOpen, onClose }) {
           <p className="settings-hint">
             Uses 2.2 credits once at least one task finishes (returned on failure). Autonomous code execution requires SANDBOX_ALLOW_LLM_TOOL=true.
           </p>
+          <p className="settings-hint">
+            Closing this panel keeps a running orchestration going, and its results remain available when you reopen it.
+          </p>
         </section>
 
         {isRunning && totalTasks === 0 && (
@@ -276,7 +272,7 @@ export default function AgentPanel({ isOpen, onClose }) {
                 </button>
               ))}
             </div>
-            <p className="settings-hint">Not saved anywhere else. Download before you close this panel or start another task.</p>
+            <p className="settings-hint">Not stored server-side; files are only in memory for this page. Download before starting another task or leaving or reloading the page.</p>
           </section>
         )}
 

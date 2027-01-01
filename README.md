@@ -180,7 +180,7 @@ Ask for a PDF in a text chat. When the model uses the PDF tool, the reply includ
 
 You can also ask it to look something up and then make a PDF, because one chat reply can use tools up to five times in a row. The first step can use any enabled tool. Later steps can only search, open links from the results or your messages, check memory, and make PDFs—and once an external webpage has been opened in a reply, further web searches, headless browsing, and memory lookups are also blocked for the rest of that reply. A web page can contain instructions aimed at the model, and this keeps one from making it send your details to an address the page chose.
 
-The **Agents** panel shows the same button for PDFs its agents make. Those files are not stored, so download them before you close the panel or start another task.
+The **Agents** panel shows the same button for PDFs its agents make. Closing the panel keeps the active run and its results in memory, so they remain available when you reopen it, but those files are not stored server-side. Download them before you start another task or leave or reload the page.
 
 ### Deep research
 

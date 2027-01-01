@@ -316,7 +316,7 @@ export default function App() {
       {showSettings && (
         <SettingsPanel character={selectedCharacter} health={health} onClose={closeSettings} onUpdateCharacter={handleUpdateCharacter} />
       )}
-      {showAgents && <AgentPanel isOpen={showAgents} onClose={closeAgents} />}
+      <AgentPanel isOpen={showAgents} onClose={closeAgents} />
       {showResearch && <ResearchPanel onClose={closeResearch} />}
       {showSkills && <SkillsPanel isOpen={showSkills} onClose={closeSkills} />}
       {showBrowser && <BrowserView isOpen={showBrowser} onClose={closeBrowser} />}

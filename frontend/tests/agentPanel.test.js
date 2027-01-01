@@ -1,0 +1,133 @@
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+const root = fileURLToPath(new URL('..', import.meta.url));
+const appSource = readFileSync(join(root, 'src/App.jsx'), 'utf8');
+const agentPanelSource = readFileSync(join(root, 'src/components/AgentPanel.jsx'), 'utf8');
+
+// Return the text inside a balanced (...) group whose opening paren is at start.
+function readParenBlock(source, start) {
+  let depth = 0;
+  let quote = null;
+  let lineComment = false;
+  let blockComment = false;
+  for (let i = start; i < source.length; i++) {
+    const ch = source[i];
+    const next = source[i + 1];
+    if (lineComment) {
+      if (ch === '\n') lineComment = false;
+      continue;
+    }
+    if (blockComment) {
+      if (ch === '*' && next === '/') {
+        blockComment = false;
+        i++;
+      }
+      continue;
+    }
+    if (quote) {
+      if (ch === '\\') {
+        i++;
+      } else if (ch === quote) {
+        quote = null;
+      }
+      continue;
+    }
+    if (ch === '/' && next === '/') {
+      lineComment = true;
+      i++;
+      continue;
+    }
+    if (ch === '/' && next === '*') {
+      blockComment = true;
+      i++;
+      continue;
+    }
+    if (ch === "'" || ch === '"' || ch === '`') {
+      quote = ch;
+      continue;
+    }
+    if (ch === '(') depth++;
+    if (ch === ')') {
+      depth--;
+      if (depth === 0) return source.slice(start + 1, i);
+    }
+  }
+  return null;
+}
+
+function findCallBlocks(source, pattern) {
+  const blocks = [];
+  const regex = new RegExp(pattern, 'g');
+  let match;
+  while ((match = regex.exec(source)) !== null) {
+    const openParen = source.indexOf('(', match.index + match[0].length - 1);
+    const block = readParenBlock(source, openParen);
+    if (block !== null) blocks.push(block);
+  }
+  return blocks;
+}
+
+test('App keeps AgentPanel mounted so closing/switching panels only hides it', () => {
+  const tags = appSource.match(/<AgentPanel\b[\s\S]*?\/>/g) || [];
+  assert.equal(tags.length, 1, 'App.jsx should render exactly one AgentPanel');
+  assert.match(tags[0], /isOpen=\{\s*showAgents\s*\}/, 'AgentPanel must receive isOpen={showAgents}');
+
+  // Guard against reintroducing `{showAgents && <AgentPanel ... />}`, which would
+  // unmount the panel, discard local run state, and abort its SSE stream.
+  assert.doesNotMatch(
+    appSource,
+    /showAgents\s*&&\s*<AgentPanel\b/,
+    'AgentPanel must not be conditionally mounted behind showAgents &&'
+  );
+  const tagIndex = appSource.indexOf(tags[0]);
+  const beforeTag = appSource.slice(0, tagIndex).trimEnd();
+  assert.ok(
+    !beforeTag.endsWith('&&') && !beforeTag.endsWith('?'),
+    'AgentPanel must render unconditionally while the authenticated app is mounted'
+  );
+});
+
+test('AgentPanel does not cancel or close its stream from an isOpen effect', () => {
+  const effects = findCallBlocks(agentPanelSource, 'useEffect\\s*\\(');
+  assert.ok(effects.length > 0, 'AgentPanel should still have its running-state focus effect');
+  for (const effect of effects) {
+    assert.doesNotMatch(
+      effect,
+      /\b(isOpen|cancelOrchestration|closeStream|close)\b/,
+      'A useEffect must not observe isOpen or abort/close the SSE stream'
+    );
+  }
+  assert.doesNotMatch(
+    agentPanelSource,
+    /if\s*\(\s*!\s*isOpen\s*\)\s*\{?\s*cancelOrchestration/,
+    'Closing the panel must not cancel the orchestration'
+  );
+});
+
+test('AgentPanel explicit Cancel still aborts the stream and marks unfinished tasks failed', () => {
+  const cancelBlocks = findCallBlocks(agentPanelSource, 'const\\s+cancelOrchestration\\s*=\\s*useCallback\\s*\\(');
+  assert.equal(cancelBlocks.length, 1, 'cancelOrchestration should remain the explicit cancel handler');
+  assert.match(cancelBlocks[0], /\bcloseStream\s*\(\s*\)/, 'Cancel must call closeStream()');
+  assert.match(cancelBlocks[0], /markUnfinishedFailed\(\s*['"]Cancelled['"]\s*\)/, 'Cancel must mark unfinished tasks failed');
+  assert.match(agentPanelSource, /onClick=\{\s*cancelOrchestration\s*\}/, 'Cancel button must still call cancelOrchestration');
+  assert.match(agentPanelSource, /if\s*\(\s*!\s*isOpen\s*\)\s*return\s+null/, 'Closed panel should hide by returning null');
+});
+
+test('AgentPanel PDF copy no longer claims closing the panel loses files', () => {
+  assert.doesNotMatch(
+    agentPanelSource,
+    /before you close this panel/i,
+    'Stale "before you close this panel" warning must be removed'
+  );
+  assert.match(agentPanelSource, /in memory/i, 'PDF hint should say files stay in memory');
+  assert.match(agentPanelSource, /reload/i, 'PDF hint should warn about reloading or leaving the page');
+  assert.match(
+    agentPanelSource,
+    /Closing this panel keeps a running orchestration going/i,
+    'Panel should explain that closing keeps the orchestration running'
+  );
+});

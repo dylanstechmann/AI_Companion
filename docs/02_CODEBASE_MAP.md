@@ -100,7 +100,7 @@ AI_Companion/
 
 ### Agent Orchestration Flow
 1. `POST /api/agents/orchestrate` plans tasks, runs the agents, merges their results, and streams each step as a JSON event.
-2. `generate_pdf` stages bytes on the agent, as in chat. Runs are not stored, so `task_completed` carries them as base64 in `pdfs`, and `AgentPanel.jsx` keeps them only while it is open.
+2. `generate_pdf` stages bytes on the agent, as in chat. Runs are not stored, so `task_completed` carries them as base64 in `pdfs`. `AgentPanel.jsx` stays mounted while hidden (closing or switching panels only hides it), so closing or switching panels does not cancel the stream or discard local results/PDFs; explicit Cancel aborts the stream and marks unfinished tasks failed. Results remain unstored and do not survive page reload or logout.
 
 ### Deep Research Flow
 1. `POST /api/agent/research` reserves credits, records a `research_jobs` row with their cost, and returns its `job_id`.
