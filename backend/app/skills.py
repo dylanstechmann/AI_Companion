@@ -353,6 +353,22 @@ class SkillManager:
         code: str,
         functions_schema: list[dict[str, Any]],
     ) -> dict[str, Any]:
+        """Create or update a skill on disk without blocking the event loop."""
+        return await asyncio.to_thread(
+            self._create_skill_sync,
+            name,
+            description,
+            code,
+            functions_schema,
+        )
+
+    def _create_skill_sync(
+        self,
+        name: str,
+        description: str,
+        code: str,
+        functions_schema: list[dict[str, Any]],
+    ) -> dict[str, Any]:
         """Create or update a skill on disk and load it atomically (rolling back on failure)."""
         skill_dir = self._resolve_skill_dir(name)
         safe_name = skill_dir.name

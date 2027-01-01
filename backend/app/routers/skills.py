@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
 
 from fastapi import APIRouter, Depends, HTTPException, Request
@@ -21,6 +22,8 @@ from app.schemas import (
 logger = logging.getLogger(__name__)
 
 router = APIRouter(tags=["Skills"])
+
+SKILL_EXECUTION_TIMEOUT_SECONDS = 60.0
 
 
 @router.get("/api/skills", response_model=SkillListResponse)
@@ -103,8 +106,20 @@ async def execute_skill(
         safe_fn,
     )
     try:
-        result = await sm.execute(skill_name, body.function, body.args)
+        result = await asyncio.wait_for(
+            sm.execute(skill_name, body.function, body.args),
+            timeout=SKILL_EXECUTION_TIMEOUT_SECONDS,
+        )
         return SkillExecuteResponse(result=result)
+    except (asyncio.TimeoutError, TimeoutError):
+        logger.warning(
+            "Skill execution timed out | user_id=%s skill=%r function=%r timeout=%.1fs",
+            user.get("id"),
+            safe_skill,
+            safe_fn,
+            SKILL_EXECUTION_TIMEOUT_SECONDS,
+        )
+        raise HTTPException(504, "Skill execution timed out.")
     except KeyError as exc:
         raise HTTPException(404, "Skill or function not found.") from exc
     except ValueError as exc:

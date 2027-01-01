@@ -8,6 +8,7 @@ import socket
 import ssl
 import sys
 import tempfile
+import threading
 import time
 import types
 import unittest
@@ -355,6 +356,84 @@ class SkillsAndBrowserAndToolsSecurityTests(AppRouteTestCase):
             )
             (manual_dir / "handler.py").write_text("async def web_search(): return 1\n", encoding="utf-8")
             self.assertFalse(sm.load("manual_shadow"))
+
+    def test_execute_skill_endpoint_times_out(self):
+        sm = skills.SkillManager(skills_dir=self.skills_dir)
+        asyncio.run(
+            sm.create_skill(
+                "slow_skill",
+                "hangs forever",
+                "import asyncio\n\nasync def hang():\n    await asyncio.sleep(5)\n    return 'late'\n",
+                [{"name": "hang", "description": "hang", "parameters": {}}],
+            )
+        )
+
+        headers = self.headers(self.register("timeout@example.test", "strong-password", "Sec"))
+        with patch.object(self.main, "skill_manager", sm), patch(
+            "app.routers.skills.SKILL_EXECUTION_TIMEOUT_SECONDS", 0.05
+        ):
+            res = self.client.post(
+                "/api/skills/slow_skill/execute",
+                headers=headers,
+                json={"function": "hang"},
+            )
+        self.assertEqual(res.status_code, 504, res.text)
+        self.assertEqual(res.json()["detail"], "Skill execution timed out.")
+
+    def test_create_skill_imports_off_event_loop(self):
+        sm = skills.SkillManager(skills_dir=self.skills_dir)
+        original_load = sm.load
+        started = threading.Event()
+        release = threading.Event()
+        released_by_loop = False
+        released_by_loop_at_load_exit = None
+
+        def blocking_load(skill_name):
+            nonlocal released_by_loop_at_load_exit
+            started.set()
+            release.wait(timeout=5.0)
+            released_by_loop_at_load_exit = released_by_loop
+            return original_load(skill_name)
+
+        def watchdog():
+            if not started.wait(timeout=5.0):
+                return
+            if not release.wait(timeout=1.0):
+                release.set()
+
+        sm.load = blocking_load
+        watchdog_thread = threading.Thread(target=watchdog, daemon=True)
+        watchdog_thread.start()
+        self.addCleanup(release.set)
+
+        created = {}
+
+        async def _exercise():
+            nonlocal released_by_loop
+            task = asyncio.create_task(
+                sm.create_skill(
+                    "import_probe",
+                    "probe",
+                    "async def probe():\n    return 'ok'\n",
+                    [{"name": "probe", "description": "probe", "parameters": {}}],
+                )
+            )
+            for _ in range(500):
+                if started.is_set():
+                    break
+                await asyncio.sleep(0.01)
+            self.assertTrue(started.is_set(), "load() never ran")
+            released_by_loop = True
+            release.set()
+            created.update(await task)
+
+        asyncio.run(_exercise())
+        watchdog_thread.join(timeout=5.0)
+
+        self.assertIs(released_by_loop_at_load_exit, True)
+        self.assertEqual(created.get("name"), "import_probe")
+        sm.load = original_load
+        sm.unload("import_probe")
 
     def test_browser_service_ssrf_redirects_websockets_and_empty_screenshot_url(self):
         bs = browser.BrowserService()
