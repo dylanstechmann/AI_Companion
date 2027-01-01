@@ -229,14 +229,14 @@ async def generate_character_3d_avatar(
     if not char:
         raise HTTPException(status_code=404, detail="Character not found.")
 
-    ps = get_payment_service()
     description = body.description or char.get("appearance_description", "") or ""
     gender = body.gender
     service = get_avatar3d_service()
+    rpm_configured = bool((getattr(config.get_settings(), "RPM_API_KEY", "") or "").strip())
 
-    async with ps.usage_reservation(user["id"], "avatar_generation") as reservation:
+    async def _generate() -> dict:
         try:
-            result = await service.generate_avatar_from_description(description, gender=gender)
+            return await service.generate_avatar_from_description(description, gender=gender)
         except HTTPException:
             raise
         except Exception as exc:
@@ -247,15 +247,26 @@ async def generate_character_3d_avatar(
             )
             raise HTTPException(status_code=500, detail="3D avatar generation failed.") from exc
 
-        avatar_url = result["avatar_url"]
-        await reservation.commit()
-        await update_character(character_id, avatar_3d_url=avatar_url)
-
+    def _response(result: dict) -> Avatar3DGenerateResponse:
         return Avatar3DGenerateResponse(
-            avatar_url=avatar_url,
+            avatar_url=result["avatar_url"],
             thumbnail_url=result["thumbnail_url"],
             avatar_id=result["avatar_id"],
         )
+
+    if not rpm_configured:
+        # No provider key: the service returns a pre-made stock avatar at no cost,
+        # so users are not billed (and zero-credit users still get the fallback).
+        result = await _generate()
+        await update_character(character_id, avatar_3d_url=result["avatar_url"])
+        return _response(result)
+
+    ps = get_payment_service()
+    async with ps.usage_reservation(user["id"], "avatar_generation") as reservation:
+        result = await _generate()
+        await reservation.commit()
+        await update_character(character_id, avatar_3d_url=result["avatar_url"])
+        return _response(result)
 
 
 @router.get("/api/avatars/{filename}")

@@ -169,6 +169,10 @@ class Avatar3DService:
         determines ``"male"`` or ``"female"``. If ``RPM_API_KEY`` is configured
         and the RPM API call fails, raises ``RuntimeError`` rather than silently
         returning a fallback and billing the user.
+
+        When ``RPM_API_KEY`` is not configured, a pre-made stock avatar is
+        returned. That fallback is free (no provider cost) and callers must not
+        bill or reserve credits for it.
         """
         effective_gender = (
             gender if gender in ("male", "female") else _detect_gender(description)

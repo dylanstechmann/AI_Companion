@@ -637,6 +637,7 @@ class CoreRoutesAndStorageTests(AppRouteTestCase):
 
         # 3) /api/characters/1/generate-avatar & generate-3d-avatar: failure refunds, success commits 4.4
         self.settings.IMAGE_API_KEY = "img-key"
+        self.settings.RPM_API_KEY = "rpm-key"
         bal = asyncio.run(database.get_user_credits(uid))
         with patch("app.routers.characters.get_avatar_generator", return_value=Mock(generate=AsyncMock(side_effect=RuntimeError("img down")))):
             self.assertEqual(self.client.post("/api/characters/1/generate-avatar", headers=headers).status_code, 500)
@@ -650,6 +651,21 @@ class CoreRoutesAndStorageTests(AppRouteTestCase):
         with patch("app.avatar3d_service.get_avatar3d_service", return_value=Mock(generate_avatar_from_description=AsyncMock(side_effect=RuntimeError("rpm down")))):
             self.assertEqual(self.client.post("/api/characters/1/generate-3d-avatar", headers=headers, json={}).status_code, 500)
         self.assertAlmostEqual(asyncio.run(database.get_user_credits(uid)), bal, places=2)
+
+        with patch(
+            "app.avatar3d_service.get_avatar3d_service",
+            return_value=Mock(
+                generate_avatar_from_description=AsyncMock(
+                    return_value={
+                        "avatar_url": "https://models.readyplayer.me/rpm.glb",
+                        "thumbnail_url": "https://models.readyplayer.me/rpm.png",
+                        "avatar_id": "rpm",
+                    }
+                )
+            ),
+        ):
+            self.assertEqual(self.client.post("/api/characters/1/generate-3d-avatar", headers=headers, json={}).status_code, 200)
+        self.assertAlmostEqual(asyncio.run(database.get_user_credits(uid)), bal - 4.4, places=2)
 
         # 4) /api/agent/research (detached ResearchJobRunner): failure refunds, success commits 2.2
         bal = asyncio.run(database.get_user_credits(uid))
@@ -1201,6 +1217,7 @@ class CoreRoutesAndStorageTests(AppRouteTestCase):
         self.settings.OPENROUTER_API_KEY = "test-provider-key"
         self.settings.TTS_API_KEY = "tts-key"
         self.settings.IMAGE_API_KEY = "img-key"
+        self.settings.RPM_API_KEY = "rpm-key"
 
         with patch.object(self.main, "llm_service", Mock(stream_chat=AsyncMock())), \
              patch.object(self.main, "stt_service", Mock(transcribe=AsyncMock())):
@@ -1287,6 +1304,7 @@ class CoreRoutesAndStorageTests(AppRouteTestCase):
         self.assertEqual(updated.json()["avatar_3d_url"], "/avatars/custom_3d.glb")
 
     def test_generate_3d_avatar_forwards_none_when_gender_omitted(self):
+        self.settings.RPM_API_KEY = "rpm-key"
         tokens = self.register_and_fund(credits=20.0)
         headers = self.headers(tokens)
 
@@ -1311,6 +1329,31 @@ class CoreRoutesAndStorageTests(AppRouteTestCase):
             "A woman with dark hair",
             gender=None,
         )
+
+    def test_generate_3d_avatar_stock_fallback_is_free_without_rpm_key(self):
+        self.settings.RPM_API_KEY = ""
+        tokens = self.register_and_fund(credits=0.0)
+        headers = self.headers(tokens)
+
+        res = self.client.post(
+            "/api/characters/1/generate-3d-avatar",
+            headers=headers,
+            json={"description": "A woman with dark hair"},
+        )
+
+        self.assertEqual(res.status_code, 200, res.text)
+        payload = res.json()
+        self.assertEqual(payload["avatar_url"], avatar3d_service.DEFAULT_FEMALE_AVATAR_URL)
+        self.assertEqual(payload["avatar_id"], avatar3d_service.DEFAULT_FEMALE_AVATAR_ID)
+        self.assertEqual(
+            payload["thumbnail_url"],
+            f"https://models.readyplayer.me/{avatar3d_service.DEFAULT_FEMALE_AVATAR_ID}.png",
+        )
+        self.assertAlmostEqual(
+            asyncio.run(database.get_user_credits(tokens["user"]["id"])), 0.0, places=2
+        )
+        char = asyncio.run(database.get_character(1))
+        self.assertEqual(char["avatar_3d_url"], avatar3d_service.DEFAULT_FEMALE_AVATAR_URL)
 
     def test_balance_endpoint_returns_integer_and_exact_credits(self):
         tokens = self.register_and_fund(credits=4.4)
