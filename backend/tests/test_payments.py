@@ -419,11 +419,13 @@ class PaymentsHardeningTests(AppRouteTestCase):
         # Live checkout creation (Stripe, PayPal with 401 token refresh retry, BTCPay)
         self.settings.ALLOW_MOCK_PAYMENTS = False
         self.settings.STRIPE_SECRET_KEY = "sk_live_test"
+        self.settings.STRIPE_WEBHOOK_SECRET = "whsec_stripe_live_test"
         self.settings.PAYPAL_CLIENT_ID = "pp-cid"
         self.settings.PAYPAL_SECRET = "pp-sec"
         self.settings.BTCPAY_URL = "https://btcpay.example.test"
         self.settings.BTCPAY_API_KEY = "btc-key"
         self.settings.BTCPAY_STORE_ID = "store-1"
+        self.settings.BTCPAY_WEBHOOK_SECRET = "whsec_btcpay_live_test"
 
         ps = payments.get_payment_service()
         post_mock = AsyncMock(
@@ -451,6 +453,29 @@ class PaymentsHardeningTests(AppRouteTestCase):
         self.assertEqual(p_res.json()["order_id"], "PP_LIVE_1")
         self.assertEqual(b_res.status_code, 200, b_res.text)
         self.assertEqual(b_res.json()["invoice_id"], "btc_live_1")
+
+    def test_live_credentials_without_webhook_secrets_fail_closed_without_http_or_payment_row(self):
+        tokens = self.register("nohook@example.test", "strong-password", "NoHook")
+        user_id = tokens["user"]["id"]
+        headers = self.headers(tokens)
+
+        self.settings.ALLOW_MOCK_PAYMENTS = False
+        self.settings.STRIPE_SECRET_KEY = "sk_live_test"
+        self.settings.STRIPE_WEBHOOK_SECRET = ""
+        self.settings.BTCPAY_URL = "https://btcpay.example.test"
+        self.settings.BTCPAY_API_KEY = "btc-key"
+        self.settings.BTCPAY_STORE_ID = "store-1"
+        self.settings.BTCPAY_WEBHOOK_SECRET = ""
+
+        ps = payments.get_payment_service()
+        with patch.object(ps, "_get_client", AsyncMock(return_value=Mock(is_closed=False, post=AsyncMock()))) as get_client:
+            for path in ("/api/payments/stripe/checkout", "/api/payments/btcpay/invoice"):
+                res = self.client.post(path, headers=headers, json={"pack_id": "starter"})
+                self.assertEqual(res.status_code, 503, f"{path}: {res.text}")
+                self.assertEqual(res.json()["detail"], "Payment provider is not configured.")
+            get_client.assert_not_called()
+
+        self.assertEqual(asyncio.run(database.get_payment_history(user_id)), [])
 
     def test_crypto_swap_rejects_invalid_symbol_without_http_request(self):
         with patch("app.crypto_swap.httpx.AsyncClient") as client_cls:

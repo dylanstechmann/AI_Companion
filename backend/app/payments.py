@@ -344,7 +344,8 @@ class PaymentService:
         base_url = getattr(settings, "APP_BASE_URL", "http://localhost:3000").rstrip("/")
 
         stripe_secret_key = getattr(settings, "STRIPE_SECRET_KEY", "")
-        if not stripe_secret_key:
+        stripe_webhook_secret = getattr(settings, "STRIPE_WEBHOOK_SECRET", "")
+        if not stripe_secret_key or not stripe_webhook_secret:
             if not self._is_mock_allowed(settings):
                 raise HTTPException(503, "Payment provider is not configured.")
             mock_session_id = f"stripe-mock-{uuid.uuid4().hex[:12]}"
@@ -842,7 +843,13 @@ class PaymentService:
         btcpay_url = getattr(settings, "BTCPAY_URL", "").rstrip("/")
         btcpay_api_key = getattr(settings, "BTCPAY_API_KEY", "")
         btcpay_store_id = getattr(settings, "BTCPAY_STORE_ID", "")
-        if not btcpay_url or not btcpay_api_key or not btcpay_store_id:
+        btcpay_webhook_secret = getattr(settings, "BTCPAY_WEBHOOK_SECRET", "")
+        if (
+            not btcpay_url
+            or not btcpay_api_key
+            or not btcpay_store_id
+            or not btcpay_webhook_secret
+        ):
             if not self._is_mock_allowed(settings):
                 raise HTTPException(503, "Payment provider is not configured.")
             mock_invoice_id = f"btcpay-mock-{uuid.uuid4().hex[:12]}"
