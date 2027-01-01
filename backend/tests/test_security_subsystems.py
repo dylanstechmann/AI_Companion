@@ -68,7 +68,7 @@ class CodeSandboxSecurityTests(unittest.TestCase):
         pid_file = Path(self.directory.name) / "grandchild.pid"
         code = (
             "import subprocess, sys, time\n"
-            "p = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(30)'])\n"
+            "p = subprocess.Popen([sys.executable, '-c', 'import signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); signal.signal(signal.SIGINT, signal.SIG_IGN); time.sleep(30)'])\n"
             f"with open({str(pid_file)!r}, 'w') as f:\n"
             "    f.write(str(p.pid))\n"
             "    f.flush()\n"
