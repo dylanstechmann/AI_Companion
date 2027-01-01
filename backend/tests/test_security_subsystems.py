@@ -726,6 +726,150 @@ class SkillsAndBrowserAndToolsSecurityTests(AppRouteTestCase):
             "http://***:***@proxy.example:8080",
         )
 
+    def test_browser_navigation_aggregate_byte_budget(self):
+        async def _fake_pub_dns(host, port, **_kwargs):
+            return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", port))]
+
+        async def _run():
+            bs = browser.BrowserService()
+
+            def _make_route(response):
+                return Mock(
+                    request=Mock(
+                        url="https://example.com/resource",
+                        method="GET",
+                        is_navigation_request=Mock(return_value=False),
+                    ),
+                    fetch=AsyncMock(return_value=response),
+                    fulfill=AsyncMock(),
+                    abort=AsyncMock(),
+                )
+
+            with patch("app.browser._MAX_NAVIGATION_BYTES", 1000):
+                bs._reset_navigation_budget()
+                with patch("asyncio.BaseEventLoop.getaddrinfo", side_effect=_fake_pub_dns):
+                    first_resp = Mock(
+                        status=200,
+                        headers={"content-length": "600"},
+                        dispose=AsyncMock(),
+                    )
+                    first_resp.body = AsyncMock(return_value=b"a" * 600)
+                    first_route = _make_route(first_resp)
+                    await bs._route_handler(first_route)
+                    first_route.fulfill.assert_awaited_once_with(response=first_resp)
+                    first_route.abort.assert_not_awaited()
+                    first_resp.body.assert_awaited_once()
+                    first_resp.dispose.assert_awaited_once()
+
+                    second_resp = Mock(
+                        status=200,
+                        headers={"content-length": "600"},
+                        dispose=AsyncMock(),
+                    )
+                    second_resp.body = AsyncMock(return_value=b"b" * 600)
+                    second_route = _make_route(second_resp)
+                    await bs._route_handler(second_route)
+                    second_route.abort.assert_awaited_once()
+                    second_route.fulfill.assert_not_awaited()
+                    second_resp.body.assert_not_awaited()
+                    second_resp.dispose.assert_awaited_once()
+
+                    third_resp = Mock(status=200, headers={}, dispose=AsyncMock())
+                    third_resp.body = AsyncMock(return_value=b"c" * 500)
+                    third_route = _make_route(third_resp)
+                    await bs._route_handler(third_route)
+                    third_route.abort.assert_awaited_once()
+                    third_route.fulfill.assert_not_awaited()
+                    third_resp.body.assert_awaited_once()
+                    third_resp.dispose.assert_awaited_once()
+
+        asyncio.run(_run())
+
+    def test_browser_navigation_request_budget(self):
+        async def _fake_pub_dns(host, port, **_kwargs):
+            return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", port))]
+
+        async def _run():
+            bs = browser.BrowserService()
+
+            def _make_route():
+                response = Mock(status=200, headers={}, dispose=AsyncMock())
+                route = Mock(
+                    request=Mock(
+                        url="https://example.com/ok",
+                        method="GET",
+                        is_navigation_request=Mock(return_value=False),
+                    ),
+                    fetch=AsyncMock(return_value=response),
+                    fulfill=AsyncMock(),
+                    abort=AsyncMock(),
+                )
+                return route, response
+
+            with patch("app.browser._MAX_NAVIGATION_REQUESTS", 2):
+                bs._reset_navigation_budget()
+                with patch("asyncio.BaseEventLoop.getaddrinfo", side_effect=_fake_pub_dns):
+                    for _ in range(2):
+                        route, response = _make_route()
+                        await bs._route_handler(route)
+                        route.fulfill.assert_awaited_once()
+                        route.abort.assert_not_awaited()
+                        response.dispose.assert_awaited_once()
+
+                    third_route, _ = _make_route()
+                    await bs._route_handler(third_route)
+                    third_route.abort.assert_awaited_once()
+                    third_route.fulfill.assert_not_awaited()
+                    self.assertEqual(third_route.fetch.await_count, 0)
+
+        asyncio.run(_run())
+
+    def test_browser_navigation_budget_resets_per_operation(self):
+        async def _fake_pub_dns(host, port, **_kwargs):
+            return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", port))]
+
+        def _make_route():
+            response = Mock(status=200, headers={}, dispose=AsyncMock())
+            route = Mock(
+                request=Mock(
+                    url="https://example.com/ok",
+                    method="GET",
+                    is_navigation_request=Mock(return_value=False),
+                ),
+                fetch=AsyncMock(return_value=response),
+                fulfill=AsyncMock(),
+                abort=AsyncMock(),
+            )
+            return route, response
+
+        async def _run():
+            bs = browser.BrowserService()
+            with patch("app.browser._MAX_NAVIGATION_REQUESTS", 1):
+                bs._reset_navigation_budget()
+                with patch("asyncio.BaseEventLoop.getaddrinfo", side_effect=_fake_pub_dns):
+                    first_route, first_resp = _make_route()
+                    await bs._route_handler(first_route)
+                    first_route.fulfill.assert_awaited_once()
+                    first_route.abort.assert_not_awaited()
+                    first_resp.dispose.assert_awaited_once()
+
+                    exhausted_route, _ = _make_route()
+                    await bs._route_handler(exhausted_route)
+                    exhausted_route.abort.assert_awaited_once()
+                    exhausted_route.fulfill.assert_not_awaited()
+                    self.assertEqual(exhausted_route.fetch.await_count, 0)
+
+                    async with bs._acquire_lock():
+                        pass
+
+                    after_route, after_resp = _make_route()
+                    await bs._route_handler(after_route)
+                    after_route.fulfill.assert_awaited_once()
+                    after_route.abort.assert_not_awaited()
+                    after_resp.dispose.assert_awaited_once()
+
+        asyncio.run(_run())
+
     def test_ssrf_safe_fetch_redirects_byte_caps_and_ip_pinning(self):
         async def _fake_pub_dns(host, port, **_kwargs):
             return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", port))]

@@ -30,6 +30,9 @@ _BATCH_OP_TIMEOUT_SECONDS: float = 60.0
 _LOCK_ACQUIRE_TIMEOUT_SECONDS: float = 30.0
 _MAX_TEXT_CHARS: int = 5_000
 _MAX_ROUTE_RESPONSE_BYTES: int = 15_000_000
+_MAX_NAVIGATION_BYTES: int = 50_000_000
+_MAX_NAVIGATION_REQUESTS: int = 256
+_MAX_NAVIGATION_SECONDS: float = 60.0
 _MAX_REDIRECT_HOPS: int = 5
 _IDLE_CLOSE_SECONDS: float = 600.0
 _MAX_NAVIGATIONS_PER_CONTEXT: int = 50
@@ -72,6 +75,50 @@ class BrowserService:
         self._idle_timer: Optional[asyncio.TimerHandle] = None
         self._idle_close_task: Optional[asyncio.Task[Any]] = None
         self._lock: asyncio.Lock = asyncio.Lock()
+        self._nav_budget_generation: int = 0
+        self._nav_bytes_used: int = 0
+        self._nav_requests_used: int = 0
+        self._nav_deadline: float = 0.0
+        self._reset_navigation_budget()
+
+    def _reset_navigation_budget(self) -> None:
+        self._nav_budget_generation += 1
+        self._nav_bytes_used = 0
+        self._nav_requests_used = 0
+        self._nav_deadline = time.monotonic() + _MAX_NAVIGATION_SECONDS
+
+    def _reserve_navigation_request(self, generation: int) -> bool:
+        if generation != self._nav_budget_generation:
+            return False
+        if time.monotonic() >= self._nav_deadline:
+            return False
+        if self._nav_requests_used >= _MAX_NAVIGATION_REQUESTS:
+            return False
+        self._nav_requests_used += 1
+        return True
+
+    def _reserve_navigation_bytes(self, generation: int, amount: int) -> bool:
+        if generation != self._nav_budget_generation:
+            return False
+        if amount < 0:
+            return False
+        if self._nav_bytes_used + amount > _MAX_NAVIGATION_BYTES:
+            return False
+        self._nav_bytes_used += amount
+        return True
+
+    def _release_navigation_bytes(self, generation: int, amount: int) -> None:
+        if generation != self._nav_budget_generation:
+            return
+        if amount <= 0:
+            return
+        self._nav_bytes_used = max(0, self._nav_bytes_used - amount)
+
+    def _navigation_remaining_seconds(self, generation: int) -> Optional[float]:
+        if generation != self._nav_budget_generation:
+            return None
+        remaining = self._nav_deadline - time.monotonic()
+        return remaining if remaining > 0 else None
 
     def _cancel_idle_timer(self) -> None:
         if self._idle_timer is not None:
@@ -130,6 +177,7 @@ class BrowserService:
         except (asyncio.TimeoutError, TimeoutError) as exc:
             raise RuntimeError("Browser service is busy; please try again shortly.") from exc
         self._cancel_idle_timer()
+        self._reset_navigation_budget()
         try:
             yield
         finally:
@@ -170,10 +218,22 @@ class BrowserService:
             logger.warning("Browser route blocked non-HTTP(S) scheme: %s", _sanitize_log_field(scheme))
             await self._safe_abort(route)
             return
+
+        budget_generation = self._nav_budget_generation
+        if not self._reserve_navigation_request(budget_generation):
+            logger.warning("Browser route aborted: navigation request budget exhausted or expired.")
+            await self._safe_abort(route)
+            return
+        nav_reserved_bytes = 0
+
         try:
             current_url = await ssrf.validate_public_url(req_url)
         except ValueError as exc:
             logger.warning("Browser route blocked unsafe URL (%s)", _sanitize_log_field(str(exc)))
+            await self._safe_abort(route)
+            return
+        if budget_generation != self._nav_budget_generation:
+            logger.warning("Browser route aborted: navigation budget was reset.")
             await self._safe_abort(route)
             return
 
@@ -214,18 +274,31 @@ class BrowserService:
             fetch_url: Optional[str] = None
             method = getattr(route.request, "method", "GET") or "GET"
             for hop in range(_MAX_REDIRECT_HOPS + 1):
+                remaining_seconds = self._navigation_remaining_seconds(budget_generation)
+                if remaining_seconds is None:
+                    logger.warning("Browser route aborted: navigation budget expired or reset.")
+                    await self._safe_abort(route)
+                    return
+                timeout_ms = max(
+                    1,
+                    min(self._nav_timeout_ms, int(remaining_seconds * 1000)),
+                )
                 if fetch_url is None:
                     response = await fetch_fn(
                         max_redirects=0,
-                        timeout=self._nav_timeout_ms,
+                        timeout=timeout_ms,
                     )
                 else:
                     response = await fetch_fn(
                         url=fetch_url,
                         method=method,
                         max_redirects=0,
-                        timeout=self._nav_timeout_ms,
+                        timeout=timeout_ms,
                     )
+                if budget_generation != self._nav_budget_generation:
+                    logger.warning("Browser route aborted: navigation budget was reset.")
+                    await self._safe_abort(route)
+                    return
                 status_code = getattr(response, "status", 200)
                 resp_headers = getattr(response, "headers", {}) or {}
                 location = resp_headers.get("location") or resp_headers.get("Location")
@@ -247,6 +320,10 @@ class BrowserService:
                             "Browser route blocked unsafe redirect (%s)",
                             _sanitize_log_field(str(exc)),
                         )
+                        await self._safe_abort(route)
+                        return
+                    if budget_generation != self._nav_budget_generation:
+                        logger.warning("Browser route aborted: navigation budget was reset.")
                         await self._safe_abort(route)
                         return
 
@@ -321,28 +398,74 @@ class BrowserService:
                     resp_headers.get("content-length")
                     or resp_headers.get("Content-Length")
                 )
+                content_length_value: Optional[int] = None
                 if content_length is not None:
                     try:
-                        if int(content_length) > _MAX_ROUTE_RESPONSE_BYTES:
+                        parsed_content_length: Optional[int] = int(content_length)
+                    except (TypeError, ValueError):
+                        parsed_content_length = None
+                    if parsed_content_length is not None and parsed_content_length >= 0:
+                        content_length_value = parsed_content_length
+                        if parsed_content_length > _MAX_ROUTE_RESPONSE_BYTES:
                             logger.warning(
                                 "Browser route aborted oversized response (%s bytes).",
                                 _sanitize_log_field(str(content_length)),
                             )
                             await self._safe_abort(route)
                             return
-                    except ValueError:
-                        pass
 
                 body_fn = getattr(response, "body", None)
                 if inspect.iscoroutinefunction(body_fn):
-                    body = await body_fn()
-                    if isinstance(body, (bytes, bytearray)) and len(body) > _MAX_ROUTE_RESPONSE_BYTES:
+                    if content_length_value is not None:
+                        reserve_amount = content_length_value
+                    else:
+                        remaining_bytes = _MAX_NAVIGATION_BYTES - self._nav_bytes_used
+                        if remaining_bytes <= 0:
+                            logger.warning(
+                                "Browser route aborted: navigation byte budget exhausted."
+                            )
+                            await self._safe_abort(route)
+                            return
+                        reserve_amount = min(_MAX_ROUTE_RESPONSE_BYTES, remaining_bytes)
+                    if not self._reserve_navigation_bytes(budget_generation, reserve_amount):
                         logger.warning(
-                            "Browser route aborted oversized response body (%d bytes).",
-                            len(body),
+                            "Browser route aborted: navigation byte budget exhausted."
                         )
                         await self._safe_abort(route)
                         return
+                    nav_reserved_bytes = reserve_amount
+                    body = await body_fn()
+                    if budget_generation != self._nav_budget_generation:
+                        logger.warning("Browser route aborted: navigation budget was reset.")
+                        await self._safe_abort(route)
+                        return
+                    if isinstance(body, (bytes, bytearray)):
+                        if len(body) > _MAX_ROUTE_RESPONSE_BYTES:
+                            logger.warning(
+                                "Browser route aborted oversized response body (%d bytes).",
+                                len(body),
+                            )
+                            await self._safe_abort(route)
+                            return
+                        actual_body_bytes = len(body)
+                    else:
+                        actual_body_bytes = 0
+                    if actual_body_bytes > nav_reserved_bytes:
+                        extra_bytes = actual_body_bytes - nav_reserved_bytes
+                        if not self._reserve_navigation_bytes(budget_generation, extra_bytes):
+                            logger.warning(
+                                "Browser route aborted: navigation byte budget exceeded by response body."
+                            )
+                            await self._safe_abort(route)
+                            return
+                        nav_reserved_bytes = 0
+                    elif actual_body_bytes < nav_reserved_bytes:
+                        self._release_navigation_bytes(
+                            budget_generation, nav_reserved_bytes - actual_body_bytes
+                        )
+                        nav_reserved_bytes = 0
+                    else:
+                        nav_reserved_bytes = 0
 
                 await fulfill_fn(response=response)
                 return
@@ -350,6 +473,9 @@ class BrowserService:
             logger.debug("Browser route fetch/fulfill failed; aborting route.", exc_info=True)
             await self._safe_abort(route)
         finally:
+            if nav_reserved_bytes > 0:
+                self._release_navigation_bytes(budget_generation, nav_reserved_bytes)
+                nav_reserved_bytes = 0
             if response is not None:
                 await self._dispose_response(response)
 
@@ -388,6 +514,7 @@ class BrowserService:
 
     async def _close_unlocked(self) -> None:
         self._cancel_idle_timer()
+        self._reset_navigation_budget()
         self._frame_redirect_hops.clear()
         self._pending_nav_redirect = None
         self._in_managed_goto = False
@@ -448,6 +575,7 @@ class BrowserService:
                 user_agent="AI-Companion/1.0 (browser-automation)",
                 service_workers="block",
             )
+            self._reset_navigation_budget()
             await self.context.route("**/*", self._route_handler)
             route_ws = getattr(self.context, "route_web_socket", None)
             if callable(route_ws):
