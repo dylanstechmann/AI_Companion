@@ -10,7 +10,7 @@ from fastapi import APIRouter, Depends, HTTPException, Request
 from app import config
 from app.auth import require_auth
 from app.http_utils import read_bounded_body
-from app.payments import CREDIT_PACKS, get_payment_service
+from app.payments import CREDIT_PACKS, get_payment_rate_limiter, get_payment_service
 from app.schemas import (
     BTCPayInvoiceResponse,
     BalanceResponse,
@@ -34,6 +34,14 @@ router = APIRouter(tags=["Payments"])
 
 _SAFE_INVOICE_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,128}$")
 _MAX_WEBHOOK_BODY_BYTES = 262_144  # 256 KiB
+_INVOICE_STATUS_BUCKET = "payments_invoice_status"
+_INVOICE_STATUS_MAX_ATTEMPTS = 30
+_INVOICE_STATUS_WINDOW_SECONDS = 60
+
+
+def reset_payment_rate_limits() -> None:
+    """Clear per-user payment invoice status rate limit state (primarily for tests)."""
+    get_payment_rate_limiter().reset_bucket(_INVOICE_STATUS_BUCKET)
 
 
 def _reject_unsupported_redirect_url(body: CheckoutRequest) -> None:
@@ -224,6 +232,14 @@ async def check_invoice_status(
     """Check status of an invoice owned by the current user."""
     if not _SAFE_INVOICE_ID_RE.match(invoice_id):
         raise HTTPException(400, "Invalid invoice ID format.")
+
+    get_payment_rate_limiter().check(
+        _INVOICE_STATUS_BUCKET,
+        f"user:{user['id']}",
+        _INVOICE_STATUS_MAX_ATTEMPTS,
+        _INVOICE_STATUS_WINDOW_SECONDS,
+        "invoice status check",
+    )
 
     ps = get_payment_service()
     result = await ps.check_invoice(invoice_id, expected_user_id=user["id"])
