@@ -52,9 +52,12 @@ generated `JWT_SECRET` of at least 32 characters (short or `change-me*`
 placeholder keys are rejected in every mode), an explicit non-wildcard
 `CORS_ORIGINS`, and a public HTTPS `APP_BASE_URL` (non-HTTPS or localhost
 values are rejected in production). Production startup also requires a non-blank
-`OPENROUTER_API_KEY`; only development can start without one. Use the same
-secret for all backend workers and replicas. A blank development secret is
-generated once per process and tokens stop working after restart.
+`OPENROUTER_API_KEY`; only development can start without one. Run exactly one
+backend process per SQLite database: Deep Research startup recovery settles
+queued/running jobs left by a previous process, so multiple workers or replicas
+sharing that database can incorrectly fail each other's jobs. A blank
+development secret is generated once per process and tokens stop working after
+restart.
 
 ### Bootstrapping a fresh production deployment
 

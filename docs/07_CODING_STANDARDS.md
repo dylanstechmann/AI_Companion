@@ -40,13 +40,13 @@ Conventions for contributors and coding agents working on this repository.
 - Use atomic conditional updates (e.g., `deduct_user_credits`, `claim_and_credit_payment`) for balances and state transitions.
 
 ### Streaming & Error Handling
-- Chat and agent SSE endpoints emit JSON objects: `data: {"text": "..."}\n\n` (or structured event JSON), `data: {"error": "..."}\n\n` on failure, and `data: [DONE]\n\n` as the terminator.
+- Chat SSE uses JSON text envelopes by default and ends with `data: [DONE]\n\n`. `stream_format=legacy` opts into newline-safe raw text (one `data:` line per source line, no typed events, literal `[DONE]` text JSON-escaped, EOF termination). Errors remain JSON. Agent SSE remains JSON-framed.
 - Never leak `str(exc)` or stack traces in HTTP error responses; log full exceptions with `logger.exception(...)` and return sanitized user-facing messages.
 - Do not log PII (plaintext emails, prompts, proxy credentials) or raw `X-Forwarded-For` values.
 
 ### Security Boundaries
 - Validate all external HTTP(S) targets through `backend/app/ssrf.py` (`validate_public_url` / `safe_fetch_text`).
-- Keep `CodeSandbox` subprocess environments scrubbed (`PATH`, `HOME`, `TMPDIR`, `LANG` on POSIX plus minimal Windows system/temp vars on `nt`), process-group and rlimit isolated via `preexec_fn` (`os.setsid()`, `RLIMIT_CPU`, `RLIMIT_FSIZE`, falling back to `start_new_session=True` when `resource` is unavailable), output-capped, and drained cleanly on timeout/cancellation.
+- Keep `CodeSandbox` subprocess environments scrubbed (`PATH`, `HOME`, `TMPDIR`, `LANG` on POSIX plus minimal Windows system/temp vars on `nt`), process-group and rlimit isolated via `preexec_fn` (`os.setsid()`, `RLIMIT_CPU`, `RLIMIT_FSIZE`, `RLIMIT_AS`, `RLIMIT_NOFILE`, falling back to `start_new_session=True` when `resource` is unavailable), output-capped, and drained cleanly on timeout/cancellation. Tune with `SANDBOX_MAX_MEMORY_BYTES` (2 GiB default for Python address space), `SANDBOX_MAX_JAVASCRIPT_MEMORY_BYTES` (8 GiB default for V8 reservations), and `SANDBOX_MAX_OPEN_FILES` (64 default); JavaScript additionally uses `NODE_OPTIONS=--max-old-space-size=128`.
 - Never expose filesystem paths or arbitrary kwargs from LLM tool calls.
 
 ---

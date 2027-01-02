@@ -20,7 +20,7 @@ A self-hosted AI companion platform for trusted operators featuring:
 
 | Layer | Technology | Notes |
 |---|---|---|
-| Backend | Python 3.11, FastAPI, Uvicorn | Async, JSON-framed SSE streaming, domain routers |
+| Backend | Python 3.11, FastAPI, Uvicorn | Async, JSON SSE by default with newline-safe legacy opt-in, domain routers |
 | LLM | OpenRouter API (`openai` SDK) | Configurable via `LLM_MODEL` (default `openai/gpt-4o`) and per-character `model_override` |
 | STT | `faster-whisper` (local GPU) or cloud (`STT_API_KEY`) | Switchable via `STT_MODE` |
 | TTS | OpenAI-compatible `/api/tts` (`TTS_API_KEY`) or browser `SpeechSynthesis` | Never falls back to `OPENROUTER_API_KEY` |
@@ -45,7 +45,7 @@ Caddy (Prod TLS + CSP, ports 80/443)
                       │               ChatPdfDownload, Sidebar, SettingsPanel, ResearchPanel, AgentPanel,
                       │               SkillsPanel, BrowserView, Modals
                       └── Hooks/API:  apiFetch (tab-scoped sessionStorage + single-flight refresh),
-                                      useSSE, useBackgroundAudio, useAvatarAudio, useSentiment, useDialogFocus
+                                      useSSE, useBackgroundAudio, useAvatarAudio, useSentiment, useDialogFocus, usePrefersReducedMotion
 ```
 
 ## Default Characters

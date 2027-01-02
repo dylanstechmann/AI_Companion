@@ -114,6 +114,8 @@ In development (`APP_ENV=development`), you can start the backend, check storage
 docker compose -f docker-compose.production.yml up --build -d
 ```
 
+Run exactly one backend process per SQLite database; Deep Research startup recovery is intentionally single-process and must not share the database across workers or replicas.
+
 > [!NOTE]
 > **Upgrading from host `./data` bind mounts (dev or prod):** Both `docker-compose.yml` and `docker-compose.production.yml` persist SQLite, ChromaDB, avatars, uploads, and skills in the `companion_data` named Docker volume owned by UID `10001:10001`. If upgrading from an older checkout that stored data in `./data`, copy `./data` into `companion_data` (and `chown -R 10001:10001`) before starting Compose so existing users, characters, and history remain available.
 > For local non-Docker development, run the backend from the repository root with `uvicorn --app-dir backend app.main:app --host 127.0.0.1 --port 8000 --reload` (and set `VITE_API_PROXY_TARGET=http://localhost:8000`, which is the Vite default outside Docker).
@@ -128,21 +130,21 @@ The development backend exposes Swagger UI at `http://localhost:8000/docs` (use 
 
 | Group | Key Endpoints | Notes |
 |---|---|---|
-| **System** | `GET /api/health`, `GET/PUT /api/config` | `/api/health` is public and probes SQLite + ChromaDB; `PUT /api/config` updates `STT_MODE` in memory until backend restart |
+| **System** | `GET /api/health`, `GET/PUT /api/config` | Public health probes SQLite + ChromaDB; `degraded`/`busy` Chroma recall returns 200 with `chromadb_status`, while SQLite or Chroma `error` returns 503. `PUT /api/config` updates `STT_MODE` in memory until backend restart |
 | **Auth** | `GET /api/auth/options`, `POST /api/auth/{register,login,refresh,demo}`, `GET /api/auth/me` | Sliding-window per-IP (`/64` for IPv6) + per-account login rate limiting |
 | **Characters** | `GET/POST /api/characters`, `PUT/DELETE /api/characters/{id}`, `GET/DELETE /api/characters/{id}/relationship`, `POST /api/characters/{id}/generate-{avatar,3d-avatar}` | Seeds 3 default characters (Greg, Tiffany, Friendly AI); opt-in Companion Mode affection per account |
-| **Chat & Uploads** | `GET /api/characters/{id}/messages`, `POST /api/chat`, `POST /api/chat/image`, `GET /api/uploads/{filename}`, `GET /api/chat/pdfs/{pdf_id}` | JSON-framed SSE; history `limit` is `1..200`, `offset` pages backwards from newest |
+| **Chat & Uploads** | `GET /api/characters/{id}/messages`, `POST /api/chat`, `POST /api/chat/image`, `GET /api/uploads/{filename}`, `GET /api/chat/pdfs/{pdf_id}` | JSON SSE by default with `[DONE]`; `stream_format=legacy` opts into newline-safe raw text without typed events or a sentinel (literal `[DONE]` text is JSON-escaped). History defaults to newest-window `limit`/`offset`; `order=legacy` opts into oldest-first pagination |
 | **Media** | `POST /api/stt`, `POST /api/tts` | Separate `STT_API_KEY` and `TTS_API_KEY` (no cross-vendor fallback) |
 | **Tools & Memory** | `POST /api/code/execute`, `POST /api/code/execute/stream`, `POST /api/agent/research`, `GET /api/agent/research`, `GET /api/agent/research/{job_id}`, `GET /api/agent/research/{job_id}/pdf`, `DELETE /api/agent/research/{job_id}`, `POST /api/memory/search` | Subprocess sandbox + ChromaDB vector search; see [Deep research](#deep-research) |
 | **Agents, Skills, Browser** | `POST /api/agents/orchestrate`, `GET/POST/DELETE /api/skills*`, `POST /api/browser/*` | SSRF-guarded browser & web tools |
-| **Payments** | `GET /api/payments/{credit-packs,balance,history,usage,invoice/{id}}`, Stripe / PayPal / BTCPay routes, `POST /api/payments/mock/settle` | Signed webhooks, atomic single-claim settlement |
+| **Payments** | `GET /api/payments/{credit-packs,balance,history,usage,invoice/{id}}`, Stripe / PayPal / BTCPay routes, `POST /api/payments/mock/settle` | Signed webhooks, atomic single-claim settlement; deprecated non-empty `redirect_url` is rejected (400), and checkout returns to `APP_BASE_URL` |
 | **Notifications** | `GET /api/notifications/vapid-public-key`, `POST /api/notifications/{subscribe,test}` | Real Web Push via `pywebpush` when VAPID keys are configured |
 
 ### Companion mode & character personas
 
 Each character can optionally set a per-character **Voice Override** (`voice_id`), **Model Override** (`model_override`, an OpenRouter ID such as `~x-ai/grok-latest`), **Opening Greeting** (`greeting`, shown on an empty conversation with a Listen button, quoted to the model, and saved as the first message once a reply succeeds), and up to six **Quick-Action Prompts** (`starter_prompts`, rendered as clickable prompt chips).
 
-A model override is billed at the low-cost rate (`0.05` credits) when its model name marks it as small (`flash`, `mini`, `nano`, `lite`, `small`, `:free`, or up to 49B parameters — including `openai/gpt-4o-mini` and `gpt-4.1-mini`/`nano`), and at the standard rate (`1.1` credits) otherwise. Surcharged suffixes (`:online`, `:thinking`, `:extended`), reasoning families (`o1`, `o3`, `o4`, `r1`), and image messages always use the standard rate (`1.1` credits). Models without tool support can still chat, but cannot search the web or make PDFs, and only models that accept images can answer an image.
+A model override is billed at the low-cost rate (`0.05` credits) when its model name marks it as small (`flash`, `mini`, `nano`, `lite`, `small`, `:free`, or up to 49B parameters — including `openai/gpt-4o-mini` and `gpt-4.1-mini`/`nano`), and at the standard rate (`1.1` credits) otherwise. Surcharged suffixes (`:online`, `:thinking`, `:extended`), reasoning families (`o1`, `o3`, `o4`, `r1`), search/deep-research slugs (`search`, `deep-research`), and image messages always use the standard rate (`1.1` credits). Models without tool support can still chat, but cannot search the web or make PDFs, and only models that accept images can answer an image.
 
 Companion Mode is opt-in per character (off by default for seeded and newly created characters). Turn it on when creating a character or under **Settings -> Character Editor**.
 
@@ -232,7 +234,7 @@ git ls-files -co --exclude-standard -z | xargs -0 python3 .claude/skills/secrets
 With the development backend running, use these checks without a bearer token. After first-run registration is closed, the auth options should show both registration and demo access disabled.
 
 ```bash
-curl -fsS http://127.0.0.1:8000/api/health        # 200 when local storage is healthy
+curl -fsS http://127.0.0.1:8000/api/health        # 200 unless SQLite/Chroma errors; inspect database_status/chromadb_status
 curl -fsS http://127.0.0.1:8000/api/auth/options  # {"registration_enabled":false,"demo_enabled":false}
 curl -i http://127.0.0.1:8000/api/characters      # 401 with WWW-Authenticate: Bearer
 ```
@@ -297,11 +299,11 @@ AI_Companion/
 │   │   ├── App.jsx
 │   │   ├── api.js              # Session storage + single-flight token refresh client
 │   │   ├── pwaNavigation.js    # Workbox navigation matchers & 5xx fallback hook
-│   │   ├── utils/              # Shared SSE stream reader, chat & report markdown, checkout URL utils
+│   │   ├── utils/              # Shared SSE stream reader, chat & report markdown, paymentSession, voice/audio, codePanel, checkout URL utils
 │   │   ├── index.css           # Dark glassmorphic design system
-│   │   ├── hooks/              # useSSE, useBackgroundAudio, useAvatarAudio, useSentiment, useDialogFocus
+│   │   ├── hooks/              # useSSE, useBackgroundAudio, useAvatarAudio, useSentiment, useDialogFocus, usePrefersReducedMotion
 │   │   └── components/         # ChatArea, VoiceRecorder, HumanAvatar3D, modals/panels
-│   └── tests/                  # node:test suite (api, avatarModel, avatarMotion, companion, pwa, reportMarkdown, researchPolling, speechStream, sse_and_ui, stage)
+│   └── tests/                  # node:test suite (agentPanel, api, avatarModel, avatarMotion, codePanel, companion, createCharacter, paymentSession, pwa, reportMarkdown, researchPolling, speechStream, sse_and_ui, stage)
 ├── docs/                       # Architecture, auth, coding standards, iOS Action Button
 ├── Caddyfile                   # Production reverse proxy with TLS, CSP & stdout logging
 ├── docker-compose.yml          # Local development Compose (127.0.0.1 ports)
