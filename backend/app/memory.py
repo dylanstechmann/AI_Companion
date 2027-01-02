@@ -30,6 +30,8 @@ class MemoryManager:
 
         settings = config.get_settings()
         self._chroma_lock = threading.Lock()
+        self._health_status_lock = threading.Lock()
+        self._last_health_status: str | None = None
         # Storage health and account setup do not need an embedding provider.
         self._client = chromadb.PersistentClient(path=settings.CHROMA_PERSIST_DIR)
         self._oai = None
@@ -201,18 +203,40 @@ class MemoryManager:
     # Health check helper
     # ------------------------------------------------------------------
 
+    def _report_health_status(self, status: str) -> str:
+        lock = getattr(self, "_health_status_lock", None)
+        if lock is None:
+            lock = threading.Lock()
+            self._health_status_lock = lock
+        with lock:
+            previous = getattr(self, "_last_health_status", None)
+            if status != previous:
+                if status == "ok":
+                    if previous is not None:
+                        logger.info("ChromaDB health recovered | previous=%s", previous)
+                else:
+                    logger.warning(
+                        "ChromaDB health changed | previous=%s status=%s",
+                        previous,
+                        status,
+                    )
+                self._last_health_status = status
+        return status
+
     def status(self) -> str:
         """Return a short string describing ChromaDB health without pinning worker threads."""
         acquired = self._chroma_lock.acquire(timeout=1.5)
         if not acquired:
-            logger.warning("ChromaDB health probe could not acquire lock within 1.5s.")
-            return "degraded"
+            logger.debug("ChromaDB health probe skipped while the store is busy.")
+            return self._report_health_status("busy")
         try:
             heartbeat = self._client.heartbeat()
-            return "ok" if heartbeat else "degraded"
+            if heartbeat:
+                return self._report_health_status("ok")
+            return self._report_health_status("degraded")
         except Exception:
             logger.exception("ChromaDB health check failed.")
-            return "error"
+            return self._report_health_status("error")
         finally:
             self._chroma_lock.release()
 

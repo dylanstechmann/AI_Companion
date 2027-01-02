@@ -885,20 +885,24 @@ async def get_messages(
     offset: int = 0,
     *,
     pdf_owner_id: int | None = None,
+    newest_first: bool = True,
 ) -> list[dict[str, Any]]:
-    """Return the newest messages, with PDF IDs only for the requesting account."""
+    """Return a bounded history window, with PDF IDs only for the requesting account."""
+    order_sql = "created_at DESC, id DESC" if newest_first else "created_at ASC, id ASC"
     async with _connect() as db:
         cursor = await db.execute(
-            """
+            f"""
             SELECT * FROM messages
             WHERE character_id = ?
-            ORDER BY created_at DESC, id DESC
+            ORDER BY {order_sql}
             LIMIT ? OFFSET ?
             """,
             (character_id, limit, offset),
         )
         rows = await cursor.fetchall()
-        messages = [_row_to_dict(row) for row in reversed(rows)]
+        if newest_first:
+            rows = list(reversed(rows))
+        messages = [_row_to_dict(row) for row in rows]
         if pdf_owner_id is not None and messages:
             by_id = {message["id"]: message for message in messages}
             cursor = await db.execute(
@@ -1121,7 +1125,7 @@ async def claim_and_credit_payment(
     pack_credits: Optional[dict[str, float]] = None,
     expected_user_id: Optional[int] = None,
 ) -> Optional[tuple[dict[str, Any], float]]:
-    """Atomically mark a pending payment paid and credit the user's balance in one transaction.
+    """Atomically mark a pending or previously failed payment paid and credit once.
 
     Returns ``(payment_row, credited_amount)`` if this call won the settlement,
     or ``None`` if the invoice was missing, belonged to another provider/user,
@@ -1140,7 +1144,7 @@ async def claim_and_credit_payment(
                 await db.rollback()
                 return None
             payment = _row_to_dict(row)
-            if payment.get("status") != "pending":
+            if payment.get("status") not in {"pending", "failed", "expired"}:
                 await db.rollback()
                 return None
             if payment.get("provider") not in (provider, "unknown"):
@@ -1154,7 +1158,7 @@ async def claim_and_credit_payment(
                 """
                 UPDATE payments
                 SET status = 'paid', provider = ?, paid_at = ?
-                WHERE invoice_id = ? AND provider IN (?, 'unknown') AND status = 'pending'
+                WHERE invoice_id = ? AND provider IN (?, 'unknown') AND status IN ('pending', 'failed', 'expired')
                 """,
                 (provider, now, invoice_id, provider),
             )
@@ -1191,6 +1195,23 @@ async def claim_and_credit_payment(
             if db.in_transaction:
                 await db.rollback()
             raise
+
+
+async def fail_payment(invoice_id: str, provider: str, *, status: str = "failed") -> bool:
+    """Mark a pending invoice failed/expired without changing credit balances."""
+    if status not in {"failed", "expired"}:
+        raise ValueError("Unsupported payment failure status.")
+    async with _connect() as db:
+        cursor = await db.execute(
+            """
+            UPDATE payments
+            SET status = ?, provider = ?
+            WHERE invoice_id = ? AND provider IN (?, 'unknown') AND status = 'pending'
+            """,
+            (status, provider, invoice_id, provider),
+        )
+        await db.commit()
+        return cursor.rowcount == 1
 
 
 async def get_payment_by_invoice(invoice_id: str) -> Optional[dict[str, Any]]:

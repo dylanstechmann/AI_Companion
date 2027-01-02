@@ -44,22 +44,36 @@ class PaymentsHardeningTests(AppRouteTestCase):
             res = self.client.post(
                 path,
                 headers=headers,
-                json={"pack_id": "plus", "redirect_url": "https://evil.example/steal"},
+                json={"pack_id": "plus"},
             )
             self.assertEqual(res.status_code, 503, f"{path}: {res.text}")
 
-        # Enable dev mock payments -> returns mock checkout using APP_BASE_URL (ignores evil redirect_url)
+        # Enable dev mock payments -> returns mock checkout using APP_BASE_URL without DeprecationWarning.
+        import warnings
+
         self.settings.ALLOW_MOCK_PAYMENTS = True
-        stripe_res = self.client.post(
-            "/api/payments/stripe/checkout",
-            headers=headers,
-            json={"pack_id": "plus", "redirect_url": "https://evil.example/steal"},
-        )
+        with warnings.catch_warnings(record=True) as caught_warnings:
+            warnings.simplefilter("always", DeprecationWarning)
+            stripe_res = self.client.post(
+                "/api/payments/stripe/checkout",
+                headers=headers,
+                json={"pack_id": "plus"},
+            )
+            blank_redirect = self.client.post(
+                "/api/payments/stripe/checkout",
+                headers=headers,
+                json={"pack_id": "plus", "redirect_url": ""},
+            )
+        payment_deprecations = [
+            w for w in caught_warnings if "payments.py" in str(w.filename)
+        ]
+        self.assertEqual(payment_deprecations, [])
         self.assertEqual(stripe_res.status_code, 200, stripe_res.text)
         stripe_data = stripe_res.json()
         self.assertEqual(stripe_data["mode"], "mock")
         self.assertTrue(stripe_data["checkout_url"].startswith("https://app.example.test/?session_id="))
         self.assertNotIn("evil.example", stripe_data["checkout_url"])
+        self.assertEqual(blank_redirect.status_code, 200, blank_redirect.text)
 
         # GET /api/payments/invoice/{id} is strictly read-only for mock invoices
         inv_id = stripe_data["session_id"]
@@ -96,6 +110,24 @@ class PaymentsHardeningTests(AppRouteTestCase):
             json={"invoice_id": inv_id},
         )
         self.assertEqual(disabled_res.status_code, 403)
+
+    def test_checkout_redirect_url_is_rejected_instead_of_silently_ignored(self):
+        tokens = self.register("redirect@example.test", "strong-password", "Redirect")
+        headers = self.headers(tokens)
+        for path in (
+            "/api/payments/stripe/checkout",
+            "/api/payments/paypal/create-order",
+            "/api/payments/btcpay/invoice",
+        ):
+            for bad_redirect in ("https://evil.example/steal", "   "):
+                with self.subTest(path=path, redirect_url=bad_redirect):
+                    res = self.client.post(
+                        path,
+                        headers=headers,
+                        json={"pack_id": "plus", "redirect_url": bad_redirect},
+                    )
+                    self.assertEqual(res.status_code, 400, f"{path}: {res.text}")
+                    self.assertIn("APP_BASE_URL", res.json()["detail"])
 
     def test_invoice_and_paypal_idor_and_id_validation(self):
         u1 = self.register("owner1@example.test", "strong-password", "Owner1")
@@ -282,6 +314,193 @@ class PaymentsHardeningTests(AppRouteTestCase):
         self.assertTrue(replay.json().get("already_processed"))
         self.assertEqual(asyncio.run(database.get_user_credits(user_id)), 2500.0)
 
+    def test_stripe_async_payment_succeeded_is_credited(self):
+        tokens = self.register("stripe-delayed@example.test", "strong-password", "Stripe Delayed")
+        user_id = tokens["user"]["id"]
+        asyncio.run(
+            database.create_payment(user_id, "cs_test_delayed", 2000, provider="stripe", pack_id="plus")
+        )
+        self.settings.STRIPE_SECRET_KEY = "sk_test_dummy"
+        self.settings.STRIPE_WEBHOOK_SECRET = "whsec_dummy_secret"
+
+        payload_str = json.dumps({
+            "type": "checkout.session.async_payment_succeeded",
+            "data": {"object": {"id": "cs_test_delayed"}},
+        })
+        paid_resp = Mock(
+            status_code=200,
+            json=Mock(return_value={
+                "id": "cs_test_delayed",
+                "payment_status": "paid",
+                "client_reference_id": str(user_id),
+                "metadata": {"pack": "plus"},
+            }),
+        )
+        ps = payments.get_payment_service()
+        with patch.object(
+            ps,
+            "_get_client",
+            AsyncMock(return_value=Mock(is_closed=False, get=AsyncMock(return_value=paid_resp), aclose=AsyncMock())),
+        ):
+            res = self.client.post(
+                "/api/payments/stripe/webhook",
+                content=payload_str,
+                headers={"Stripe-Signature": _stripe_sig(payload_str, self.settings.STRIPE_WEBHOOK_SECRET)},
+            )
+
+        self.assertEqual(res.status_code, 200, res.text)
+        self.assertEqual(res.json()["credits"], 2500)
+        self.assertEqual(asyncio.run(database.get_user_credits(user_id)), 2500.0)
+
+    def test_failure_then_verified_settlement_credits_once_without_downgrading_paid(self):
+        tokens = self.register("failure@example.test", "strong-password", "Failure")
+        user_id = tokens["user"]["id"]
+        asyncio.run(database.create_payment(user_id, "cs_test_failed", 2000, provider="stripe", pack_id="plus"))
+        asyncio.run(database.create_payment(user_id, "cs_test_expired", 500, provider="stripe", pack_id="starter"))
+        asyncio.run(database.create_payment(user_id, "inv_expired", 2000, provider="btcpay", pack_id="plus"))
+        self.settings.STRIPE_SECRET_KEY = "sk_test_dummy"
+        self.settings.STRIPE_WEBHOOK_SECRET = "whsec_dummy_secret"
+        self.settings.BTCPAY_WEBHOOK_SECRET = "btcpay_dummy_secret"
+
+        stripe_payload = json.dumps({
+            "id": "evt_failed",
+            "type": "checkout.session.async_payment_failed",
+            "data": {"object": {"id": "cs_test_failed"}},
+        })
+        stripe_res = self.client.post(
+            "/api/payments/stripe/webhook",
+            content=stripe_payload,
+            headers={"Stripe-Signature": _stripe_sig(stripe_payload, self.settings.STRIPE_WEBHOOK_SECRET)},
+        )
+        self.assertEqual(stripe_res.status_code, 200, stripe_res.text)
+        self.assertEqual(asyncio.run(database.get_payment_by_invoice("cs_test_failed"))["status"], "failed")
+
+        stripe_expired_payload = json.dumps({
+            "id": "evt_expired",
+            "type": "checkout.session.expired",
+            "data": {"object": {"id": "cs_test_expired"}},
+        })
+        stripe_exp_res = self.client.post(
+            "/api/payments/stripe/webhook",
+            content=stripe_expired_payload,
+            headers={"Stripe-Signature": _stripe_sig(stripe_expired_payload, self.settings.STRIPE_WEBHOOK_SECRET)},
+        )
+        self.assertEqual(stripe_exp_res.status_code, 200, stripe_exp_res.text)
+        self.assertEqual(asyncio.run(database.get_payment_by_invoice("cs_test_expired"))["status"], "expired")
+
+        btcpay_payload = json.dumps({"type": "InvoiceExpired", "invoiceId": "inv_expired", "deliveryId": "delivery_expired"})
+        btcpay_res = self.client.post(
+            "/api/payments/btcpay/webhook",
+            content=btcpay_payload,
+            headers={"BTCPay-Sig": _btcpay_sig(btcpay_payload, self.settings.BTCPAY_WEBHOOK_SECRET)},
+        )
+        self.assertEqual(btcpay_res.status_code, 200, btcpay_res.text)
+        self.assertEqual(asyncio.run(database.get_payment_by_invoice("inv_expired"))["status"], "expired")
+        self.assertEqual(asyncio.run(database.get_user_credits(user_id)), 0.0)
+
+        # A later provider-verified settlement wins over the local failure state.
+        stripe_success = json.dumps({
+            "type": "checkout.session.async_payment_succeeded",
+            "data": {"object": {"id": "cs_test_failed"}},
+        })
+        paid_resp = Mock(
+            status_code=200,
+            json=Mock(return_value={
+                "id": "cs_test_failed",
+                "payment_status": "paid",
+                "client_reference_id": str(user_id),
+                "metadata": {"pack": "plus"},
+            }),
+        )
+        ps = payments.get_payment_service()
+        with patch.object(
+            ps,
+            "_get_client",
+            AsyncMock(return_value=Mock(is_closed=False, get=AsyncMock(return_value=paid_resp), aclose=AsyncMock())),
+        ):
+            stripe_success_res = self.client.post(
+                "/api/payments/stripe/webhook",
+                content=stripe_success,
+                headers={"Stripe-Signature": _stripe_sig(stripe_success, self.settings.STRIPE_WEBHOOK_SECRET)},
+            )
+        self.assertEqual(stripe_success_res.status_code, 200, stripe_success_res.text)
+        self.assertEqual(asyncio.run(database.get_payment_by_invoice("cs_test_failed"))["status"], "paid")
+
+        btcpay_success = json.dumps({"type": "InvoiceSettled", "invoice": {"id": "inv_expired", "amount": 2000}})
+        with patch("app.payments.swap_crypto_to_stablecoin", AsyncMock(return_value={"executed": False})):
+            btcpay_success_res = self.client.post(
+                "/api/payments/btcpay/webhook",
+                content=btcpay_success,
+                headers={"BTCPay-Sig": _btcpay_sig(btcpay_success, self.settings.BTCPAY_WEBHOOK_SECRET)},
+            )
+        self.assertEqual(btcpay_success_res.status_code, 200, btcpay_success_res.text)
+        self.assertEqual(asyncio.run(database.get_payment_by_invoice("inv_expired"))["status"], "paid")
+        self.assertEqual(asyncio.run(database.get_user_credits(user_id)), 5000.0)
+
+        # Late failure/expiration replays cannot downgrade an already-paid row or double-credit.
+        stripe_paid_expire = json.dumps({
+            "id": "evt_late_expire",
+            "type": "checkout.session.expired",
+            "data": {"object": {"id": "cs_test_failed"}},
+        })
+        for path, payload, header in (
+            ("/api/payments/stripe/webhook", stripe_payload, {"Stripe-Signature": _stripe_sig(stripe_payload, self.settings.STRIPE_WEBHOOK_SECRET)}),
+            ("/api/payments/stripe/webhook", stripe_paid_expire, {"Stripe-Signature": _stripe_sig(stripe_paid_expire, self.settings.STRIPE_WEBHOOK_SECRET)}),
+            ("/api/payments/btcpay/webhook", btcpay_payload, {"BTCPay-Sig": _btcpay_sig(btcpay_payload, self.settings.BTCPAY_WEBHOOK_SECRET)}),
+        ):
+            replay = self.client.post(path, content=payload, headers=header)
+            self.assertEqual(replay.status_code, 200, replay.text)
+        self.assertEqual(asyncio.run(database.get_payment_by_invoice("cs_test_failed"))["status"], "paid")
+        self.assertEqual(asyncio.run(database.get_payment_by_invoice("inv_expired"))["status"], "paid")
+        self.assertEqual(asyncio.run(database.get_user_credits(user_id)), 5000.0)
+
+    def test_non_string_webhook_event_types_are_ignored_without_500(self):
+        self.settings.STRIPE_SECRET_KEY = "sk_test_dummy"
+        self.settings.STRIPE_WEBHOOK_SECRET = "whsec_dummy_secret"
+        self.settings.BTCPAY_WEBHOOK_SECRET = "btcpay_dummy_secret"
+        payload_str = json.dumps({"type": ["unexpected"]})
+
+        stripe_res = self.client.post(
+            "/api/payments/stripe/webhook",
+            content=payload_str,
+            headers={"Stripe-Signature": _stripe_sig(payload_str, self.settings.STRIPE_WEBHOOK_SECRET)},
+        )
+        self.assertEqual(stripe_res.status_code, 200, stripe_res.text)
+
+        btcpay_res = self.client.post(
+            "/api/payments/btcpay/webhook",
+            content=payload_str,
+            headers={"BTCPay-Sig": _btcpay_sig(payload_str, self.settings.BTCPAY_WEBHOOK_SECRET)},
+        )
+        self.assertEqual(btcpay_res.status_code, 200, btcpay_res.text)
+
+        for payload in (
+            {"type": "checkout.session.completed", "data": None},
+            {"type": "checkout.session.async_payment_failed", "data": ["unexpected"]},
+            {"type": "checkout.session.async_payment_failed", "data": {"object": {"id": "../bad"}}},
+            {"type": "checkout.session.expired", "data": {"object": {"id": ""}}},
+        ):
+            malformed = json.dumps(payload)
+            response = self.client.post(
+                "/api/payments/stripe/webhook",
+                content=malformed,
+                headers={"Stripe-Signature": _stripe_sig(malformed, self.settings.STRIPE_WEBHOOK_SECRET)},
+            )
+            self.assertEqual(response.status_code, 400, f"{payload}: {response.text}")
+
+        for btcpay_bad in (
+            {"type": "InvoiceSettled", "invoice": "unexpected"},
+            {"type": "InvoiceExpired", "invoice": {"id": "../bad"}},
+            {"type": "InvoiceInvalid", "invoice": {}},
+        ):
+            malformed_btcpay = json.dumps(btcpay_bad)
+            malformed_btcpay_res = self.client.post(
+                "/api/payments/btcpay/webhook",
+                content=malformed_btcpay,
+                headers={"BTCPay-Sig": _btcpay_sig(malformed_btcpay, self.settings.BTCPAY_WEBHOOK_SECRET)},
+            )
+            self.assertEqual(malformed_btcpay_res.status_code, 400, f"{btcpay_bad}: {malformed_btcpay_res.text}")
+
     def test_live_paypal_token_caching_and_check_invoice_capture(self):
         tokens = self.register("pp@example.test", "strong-password", "PayPal")
         user_id = tokens["user"]["id"]
@@ -461,20 +680,34 @@ class PaymentsHardeningTests(AppRouteTestCase):
 
         self.settings.ALLOW_MOCK_PAYMENTS = False
         self.settings.STRIPE_SECRET_KEY = "sk_live_test"
-        self.settings.STRIPE_WEBHOOK_SECRET = ""
+        self.settings.STRIPE_WEBHOOK_SECRET = "   "
+        self.settings.PAYPAL_CLIENT_ID = "   "
+        self.settings.PAYPAL_SECRET = "   "
         self.settings.BTCPAY_URL = "https://btcpay.example.test"
         self.settings.BTCPAY_API_KEY = "btc-key"
         self.settings.BTCPAY_STORE_ID = "store-1"
-        self.settings.BTCPAY_WEBHOOK_SECRET = ""
+        self.settings.BTCPAY_WEBHOOK_SECRET = "   "
 
         ps = payments.get_payment_service()
         with patch.object(ps, "_get_client", AsyncMock(return_value=Mock(is_closed=False, post=AsyncMock()))) as get_client:
-            for path in ("/api/payments/stripe/checkout", "/api/payments/btcpay/invoice"):
+            for path in (
+                "/api/payments/stripe/checkout",
+                "/api/payments/paypal/create-order",
+                "/api/payments/btcpay/invoice",
+            ):
                 res = self.client.post(path, headers=headers, json={"pack_id": "starter"})
                 self.assertEqual(res.status_code, 503, f"{path}: {res.text}")
                 self.assertEqual(res.json()["detail"], "Payment provider is not configured.")
             get_client.assert_not_called()
 
+        self.assertEqual(
+            self.client.post("/api/payments/stripe/webhook", content="{}").status_code,
+            401,
+        )
+        self.assertEqual(
+            self.client.post("/api/payments/btcpay/webhook", content="{}").status_code,
+            401,
+        )
         self.assertEqual(asyncio.run(database.get_payment_history(user_id)), [])
 
     def test_crypto_swap_rejects_invalid_symbol_without_http_request(self):

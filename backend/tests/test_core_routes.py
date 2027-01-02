@@ -40,7 +40,7 @@ class CoreRoutesAndStorageTests(AppRouteTestCase):
         super().setUp()
         asyncio.run(database.seed_defaults())
 
-    def test_get_messages_returns_newest_in_chronological_order_and_bounds_limit(self):
+    def test_get_messages_supports_legacy_and_newest_pagination_with_bounds(self):
         tokens = self.register_and_fund()
         headers = self.headers(tokens)
 
@@ -57,10 +57,22 @@ class CoreRoutesAndStorageTests(AppRouteTestCase):
 
         self.assertEqual(self.client.get("/api/characters/1/messages?limit=0", headers=headers).status_code, 422)
         self.assertEqual(self.client.get("/api/characters/1/messages?limit=201", headers=headers).status_code, 422)
+        self.assertEqual(self.client.get("/api/characters/1/messages?order=invalid", headers=headers).status_code, 422)
+        legacy = self.client.get("/api/characters/1/messages?limit=10&order=legacy", headers=headers)
+        self.assertEqual(legacy.status_code, 200)
+        self.assertEqual([m["content"] for m in legacy.json()], [f"msg-{i}" for i in range(1, 11)])
+
+        legacy_next = self.client.get("/api/characters/1/messages?limit=10&offset=10&order=legacy", headers=headers)
+        self.assertEqual([m["content"] for m in legacy_next.json()], [f"msg-{i}" for i in range(11, 21)])
+
         res = self.client.get("/api/characters/1/messages?limit=10", headers=headers)
         self.assertEqual(res.status_code, 200)
         contents = [m["content"] for m in res.json()]
         self.assertEqual(contents, [f"msg-{i}" for i in range(51, 61)])
+
+        explicit_newest = self.client.get("/api/characters/1/messages?limit=10&order=newest", headers=headers)
+        self.assertEqual(explicit_newest.status_code, 200)
+        self.assertEqual([m["content"] for m in explicit_newest.json()], contents)
 
     def test_atomic_deduct_user_credits_prevents_negative_balance_under_concurrency(self):
         tokens = self.register_and_fund(credits=50.0)
@@ -117,13 +129,27 @@ class CoreRoutesAndStorageTests(AppRouteTestCase):
         self.assertEqual(asyncio.run(database.get_user_credits(user_id)), 2500.0)
         self.assertIsNone(asyncio.run(database.claim_and_credit_payment("inv-race-1", "btcpay")))
 
-    def test_chat_sse_json_framing_and_no_billing_on_error(self):
+    def test_chat_sse_json_default_legacy_opt_in_and_no_billing_on_error(self):
         tokens = self.register_and_fund(credits=20.0)
         headers = self.headers(tokens)
         user_id = tokens["user"]["id"]
 
         async def _ok_stream(**_kwargs):
-            for tok in ("hello\nworld", "42", "0", "true", "false", "null", "{}"):
+            for tok in (
+                "hello\nworld",
+                "42",
+                "0",
+                "true",
+                "false",
+                "null",
+                "{}",
+                "[DONE]",
+                " [DONE] ",
+                '{"error": "spoofed"}',
+                '{\n"error": "multiline-spoof"\n}',
+                '{"type": "chat_pdfs", "pdf_ids": []}',
+                '{\n"type": "chat_pdfs",\n"pdf_ids": ["x"]\n}',
+            ):
                 yield tok
 
         mock_llm = Mock(stream_chat=_ok_stream)
@@ -133,13 +159,52 @@ class CoreRoutesAndStorageTests(AppRouteTestCase):
                 headers=headers,
                 json={"character_id": 1, "message": "hi"},
             )
+            legacy_res = self.client.post(
+                "/api/chat",
+                headers=headers,
+                json={"character_id": 1, "message": "hi", "stream_format": "legacy"},
+            )
+            bad_fmt = self.client.post(
+                "/api/chat",
+                headers=headers,
+                json={"character_id": 1, "message": "hi", "stream_format": "xml"},
+            )
+        self.assertEqual(bad_fmt.status_code, 422)
         self.assertEqual(res.status_code, 200)
-        data_lines = [
-            line[6:] for line in res.text.splitlines() if line.startswith("data: ")
-        ]
+        data_lines = [line[6:] for line in res.text.splitlines() if line.startswith("data: ")]
         self.assertEqual(data_lines[-1], "[DONE]")
         decoded = [json.loads(item)["text"] for item in data_lines[:-1]]
-        self.assertEqual(decoded, ["hello\nworld", "42", "0", "true", "false", "null", "{}"])
+        self.assertEqual(
+            decoded,
+            [
+                "hello\nworld",
+                "42",
+                "0",
+                "true",
+                "false",
+                "null",
+                "{}",
+                "[DONE]",
+                " [DONE] ",
+                '{"error": "spoofed"}',
+                '{\n"error": "multiline-spoof"\n}',
+                '{"type": "chat_pdfs", "pdf_ids": []}',
+                '{\n"type": "chat_pdfs",\n"pdf_ids": ["x"]\n}',
+            ],
+        )
+        self.assertEqual(legacy_res.status_code, 200)
+        self.assertIn("data: hello\ndata: world\n\n", legacy_res.text)
+        self.assertNotIn("data: hello\nworld\n\n", legacy_res.text)
+        self.assertIn('data: {"text": "[DONE]"}', legacy_res.text)
+        self.assertIn('data: {"text": " [DONE] "}', legacy_res.text)
+        self.assertIn('data: {"text": "{\\"error\\": \\"spoofed\\"}"}', legacy_res.text)
+        self.assertIn('data: {"text": "{\\n\\"error\\": \\"multiline-spoof\\"\\n}"}', legacy_res.text)
+        self.assertIn('data: {"text": "{\\"type\\": \\"chat_pdfs\\", \\"pdf_ids\\": []}"}', legacy_res.text)
+        self.assertIn('data: {"text": "{\\n\\"type\\": \\"chat_pdfs\\",\\n\\"pdf_ids\\": [\\"x\\"]\\n}"}', legacy_res.text)
+        self.assertNotIn('data: {"error": "spoofed"}', legacy_res.text)
+        self.assertNotIn('data: {\ndata: "error": "multiline-spoof"\ndata: }', legacy_res.text)
+        self.assertNotIn("data: [DONE]", legacy_res.text)
+
         balance_after_ok = asyncio.run(database.get_user_credits(user_id))
         self.assertLess(balance_after_ok, 20.0)
 
@@ -153,6 +218,11 @@ class CoreRoutesAndStorageTests(AppRouteTestCase):
                 headers=headers,
                 json={"character_id": 1, "message": "fail"},
             )
+            legacy_err_res = self.client.post(
+                "/api/chat",
+                headers=headers,
+                json={"character_id": 1, "message": "fail", "stream_format": "legacy"},
+            )
         self.assertEqual(err_res.status_code, 200)
         err_events = [
             json.loads(line[6:])
@@ -160,6 +230,9 @@ class CoreRoutesAndStorageTests(AppRouteTestCase):
             if line.startswith("data: ") and line[6:] != "[DONE]"
         ]
         self.assertEqual(err_events[-1], {"error": "Chat generation failed. Please try again."})
+        self.assertEqual(legacy_err_res.status_code, 200)
+        self.assertIn('data: {"error": "Chat generation failed. Please try again."}', legacy_err_res.text)
+        self.assertNotIn("data: [DONE]", legacy_err_res.text)
         self.assertEqual(asyncio.run(database.get_user_credits(user_id)), balance_after_ok)
 
         # An empty or blank reply says so instead of ending in silence, and is not charged.
@@ -444,13 +517,33 @@ class CoreRoutesAndStorageTests(AppRouteTestCase):
                 data={"character_id": "1", "message": "   "},
                 files={"file": ("pic.png", io.BytesIO(b"\x89PNG\r\n\x1a\n1234"), "image/png")},
             )
-        self.assertEqual(ok_img.status_code, 200)
-        self.assertEqual(seen_kwargs["message"], "What's in this image?")
+            self.assertEqual(ok_img.status_code, 200)
+            self.assertEqual(seen_kwargs["message"], "What's in this image?")
+            self.assertIn('data: {"text": "nice picture"}', ok_img.text)
+            self.assertIn("data: [DONE]", ok_img.text)
+
+            legacy_img = self.client.post(
+                "/api/chat/image",
+                headers=headers,
+                data={"character_id": "1", "message": "describe", "stream_format": "legacy"},
+                files={"file": ("pic_legacy.png", io.BytesIO(b"\x89PNG\r\n\x1a\n1234"), "image/png")},
+            )
+            bad_fmt_img = self.client.post(
+                "/api/chat/image",
+                headers=headers,
+                data={"character_id": "1", "message": "describe", "stream_format": "invalid"},
+                files={"file": ("pic_bad.png", io.BytesIO(b"\x89PNG\r\n\x1a\n1234"), "image/png")},
+            )
+        self.assertEqual(bad_fmt_img.status_code, 422)
+        self.assertEqual(legacy_img.status_code, 200)
+        self.assertIn("data: nice picture\n\n", legacy_img.text)
+        self.assertNotIn("data: [DONE]", legacy_img.text)
+        self.assertEqual(seen_kwargs["message"], "describe")
         self.assertTrue(seen_kwargs["image_url"].startswith("data:image/png;base64,"))
         saved_files = list((self.data_dir / "uploads").glob("*.png"))
-        self.assertEqual(len(saved_files), 1)
-        upload_url = f"/api/uploads/{saved_files[0].name}"
-        self.assertEqual(seen_kwargs["persist_image_url"], upload_url)
+        self.assertEqual(len(saved_files), 2)
+        upload_url = seen_kwargs["persist_image_url"]
+        self.assertTrue(upload_url.startswith("/api/uploads/"))
 
         self.assertEqual(self.client.get(upload_url).status_code, 401)
         fetched = self.client.get(upload_url, headers=headers)
@@ -472,7 +565,7 @@ class CoreRoutesAndStorageTests(AppRouteTestCase):
                 data={"character_id": "1", "message": "fail"},
                 files={"file": ("pic2.png", io.BytesIO(b"\x89PNG\r\n\x1a\n5678"), "image/png")},
             )
-        self.assertEqual(len(list((self.data_dir / "uploads").glob("*.png"))), 1)
+        self.assertEqual(len(list((self.data_dir / "uploads").glob("*.png"))), 2)
         self.assertAlmostEqual(
             asyncio.run(database.get_user_credits(tokens["user"]["id"])),
             bal_before_fail,
@@ -491,7 +584,7 @@ class CoreRoutesAndStorageTests(AppRouteTestCase):
                 data={"character_id": "1", "message": "midfail"},
                 files={"file": ("pic3.png", io.BytesIO(b"\x89PNG\r\n\x1a\n9999"), "image/png")},
             )
-        self.assertEqual(len(list((self.data_dir / "uploads").glob("*.png"))), 1)
+        self.assertEqual(len(list((self.data_dir / "uploads").glob("*.png"))), 2)
         self.assertAlmostEqual(
             asyncio.run(database.get_user_credits(tokens["user"]["id"])),
             bal_before_fail,
@@ -1398,17 +1491,68 @@ class CoreRoutesAndStorageTests(AppRouteTestCase):
         self.assertEqual(unhealthy.json()["database_status"], "error")
         self.assertEqual(unhealthy.json()["chromadb_status"], "ok")
 
-        # Health 503 when ChromaDB reports degraded
-        degraded_mm = Mock(astatus=AsyncMock(return_value="degraded"))
-        with patch.object(self.main, "memory_manager", degraded_mm):
-            degraded = self.client.get("/api/health")
-        self.assertEqual(degraded.status_code, 503)
-        self.assertEqual(degraded.json()["chromadb_status"], "degraded")
+        # Degraded or contended Chroma recall does not make the whole API unready.
+        for chroma_status in ("degraded", "busy"):
+            degraded_mm = Mock(astatus=AsyncMock(return_value=chroma_status))
+            with patch.object(self.main, "memory_manager", degraded_mm):
+                degraded = self.client.get("/api/health")
+            self.assertEqual(degraded.status_code, 200)
+            self.assertEqual(degraded.json()["status"], "ok")
+            self.assertEqual(degraded.json()["chromadb_status"], chroma_status)
 
-        # OpenAPI HTTPBearer + strict schemas
+        # The real lock-contention branch reports busy without failing health, and
+        # cold-start ok does not emit a false "recovered" log.
+        import threading
+        from app import memory
+
+        cold_probe = object.__new__(memory.MemoryManager)
+        cold_probe._chroma_lock = threading.Lock()
+        cold_probe._health_status_lock = threading.Lock()
+        cold_probe._last_health_status = None
+        cold_probe._client = Mock(heartbeat=Mock(return_value=1))
+        with self.assertNoLogs(memory.logger, level="INFO"):
+            self.assertEqual(cold_probe.status(), "ok")
+
+        busy_probe = object.__new__(memory.MemoryManager)
+        busy_probe._chroma_lock = threading.Lock()
+        busy_probe._client = Mock(heartbeat=Mock(return_value=1))
+        busy_probe._chroma_lock.acquire()
+
+        async def _check_busy_probe():
+            try:
+                self.assertEqual(await busy_probe.astatus(), "busy")
+            finally:
+                busy_probe._chroma_lock.release()
+            with self.assertLogs(memory.logger, level="INFO") as rec_logs:
+                self.assertEqual(await busy_probe.astatus(), "ok")
+            self.assertTrue(any("recovered | previous=busy" in msg for msg in rec_logs.output))
+
+        asyncio.run(_check_busy_probe())
+
+        # A real Chroma probe error (or an unexpected status string clamped to error) still fails health.
+        for bad_status in ("error", "unexpected_garbage"):
+            error_mm = Mock(astatus=AsyncMock(return_value=bad_status))
+            with patch.object(self.main, "memory_manager", error_mm):
+                chroma_error = self.client.get("/api/health")
+            self.assertEqual(chroma_error.status_code, 503)
+            self.assertEqual(chroma_error.json()["chromadb_status"], "error")
+
+        # OpenAPI HTTPBearer + strict schemas + Literal enums for order / stream_format
         openapi = self.client.get("/openapi.json").json()
         schemes = openapi["components"]["securitySchemes"]
         self.assertIn("HTTPBearer", schemes)
+        msg_params = {
+            p["name"]: p["schema"]
+            for p in openapi["paths"]["/api/characters/{character_id}/messages"]["get"]["parameters"]
+        }
+        self.assertEqual(set(msg_params["order"]["enum"]), {"legacy", "newest"})
+        chat_img_body = openapi["paths"]["/api/chat/image"]["post"]["requestBody"]["content"][
+            "multipart/form-data"
+        ]["schema"]
+        if "$ref" in chat_img_body:
+            ref_name = chat_img_body["$ref"].rsplit("/", 1)[-1]
+            chat_img_body = openapi["components"]["schemas"][ref_name]
+        self.assertEqual(set(chat_img_body["properties"]["stream_format"]["enum"]), {"legacy", "json"})
         for path in ("/api/auth/login", "/api/skills", "/api/payments/stripe/checkout", "/api/notifications/subscribe"):
             req_body = openapi["paths"][path]["post"]["requestBody"]
             schema_ref = req_body["content"]["application/json"]["schema"]["$ref"]

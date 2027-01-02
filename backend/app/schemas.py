@@ -385,6 +385,10 @@ class ChatRequest(BaseModel):
     """Body sent by the frontend to initiate a chat completion."""
     character_id: int
     message: str = Field(..., min_length=1, max_length=32_000)
+    stream_format: Literal["legacy", "json"] = Field(
+        "json",
+        description="SSE text framing. 'json' is the default; 'legacy' opts into newline-safe raw text for older clients.",
+    )
     image: Optional[str] = Field(
         None,
         max_length=14_000_000,
@@ -418,7 +422,7 @@ ChatPdfId = Annotated[str, Field(strict=True, pattern=CHAT_PDF_ID_PATTERN)]
 
 class ChatStreamEvent(BaseModel):
     """Common base for typed non-text SSE events emitted during chat streaming."""
-    text: Literal[""] = ""  # Older text-only chat clients can ignore this event.
+    text: Literal[""] = ""  # Typed events are emitted only in JSON stream mode.
 
 
 class ChatPdfEvent(ChatStreamEvent):
@@ -502,7 +506,9 @@ class HealthResponse(BaseModel):
     database_status: Literal["ok", "error"] = "ok"
     gpu_available: bool
     stt_mode: str
-    chromadb_status: str
+    chromadb_status: Literal["ok", "degraded", "busy", "error", "uninitialised"] = Field(
+        description="Chroma recall status. 'degraded' and 'busy' return HTTP 200; 'error' returns HTTP 503.",
+    )
 
 
 class ConfigResponse(BaseModel):
@@ -708,7 +714,12 @@ class BrowserFillFormResponse(BaseModel):
 
 class CheckoutRequest(BaseModel):
     pack_id: Literal["starter", "plus", "pro", "enterprise"]
-    redirect_url: Optional[str] = Field(None, max_length=2048)
+    redirect_url: Optional[str] = Field(
+        None,
+        max_length=2048,
+        deprecated=True,
+        description="Deprecated. Non-empty values are rejected; checkout returns to APP_BASE_URL.",
+    )
 
 
 class PayPalCaptureRequest(BaseModel):

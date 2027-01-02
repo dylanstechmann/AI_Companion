@@ -771,6 +771,18 @@ class CompanionModeRouteTests(AppRouteTestCase):
         history = self.client.get("/api/characters/1/messages", headers=headers).json()
         self.assertEqual(history[-1]["content"], "Watch this!")
 
+        legacy_service, _ = self._make_llm_service([["[emotion:playful] ", "Watch this!"]])
+        with patch.object(self.main, "llm_service", legacy_service):
+            legacy_res = self.client.post(
+                "/api/chat",
+                headers=headers,
+                json={"character_id": 1, "stream_format": "legacy", "message": "Show me a trick!"},
+            )
+        self.assertEqual(legacy_res.status_code, 200)
+        self.assertIn("data: Watch this!", legacy_res.text)
+        self.assertNotIn('"type":"chat_emotion"', legacy_res.text)
+        self.assertNotIn('"type":"chat_affection"', legacy_res.text)
+
         # 2b) Image messages on /api/chat always bill the standard rate, even with a flash model override.
         before_img_bal = asyncio.run(database.get_user_credits(user_id))
         img_service, _ = self._make_llm_service(["[emotion:warm] Nice picture!"])

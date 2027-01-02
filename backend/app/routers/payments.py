@@ -36,6 +36,19 @@ _SAFE_INVOICE_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,128}$")
 _MAX_WEBHOOK_BODY_BYTES = 262_144  # 256 KiB
 
 
+def _reject_unsupported_redirect_url(body: CheckoutRequest) -> None:
+    if "redirect_url" not in body.model_fields_set:
+        return
+    # Read from __dict__ so inspecting the deprecated field does not emit a
+    # Pydantic DeprecationWarning on every checkout request.
+    raw_redirect = body.__dict__.get("redirect_url")
+    if raw_redirect is not None and raw_redirect != "":
+        raise HTTPException(
+            400,
+            "redirect_url is not supported. Checkout returns to APP_BASE_URL; configure that value instead.",
+        )
+
+
 @router.get("/api/payments/credit-packs", response_model=CreditPacksResponse)
 async def get_credit_packs() -> CreditPacksResponse:
     """List available credit packs."""
@@ -61,6 +74,7 @@ async def create_stripe_checkout(
     user: dict = Depends(require_auth),
 ) -> StripeCheckoutResponse:
     """Create a Stripe Checkout session for a credit pack."""
+    _reject_unsupported_redirect_url(body)
     ps = get_payment_service()
     try:
         res = await ps.create_stripe_checkout(user["id"], body.pack_id)
@@ -80,7 +94,7 @@ async def create_stripe_checkout(
 async def stripe_webhook(request: Request) -> WebhookResponse:
     """Stripe webhook handler."""
     settings = config.get_settings()
-    if not settings.STRIPE_SECRET_KEY or not settings.STRIPE_WEBHOOK_SECRET:
+    if not settings.STRIPE_SECRET_KEY.strip() or not settings.STRIPE_WEBHOOK_SECRET.strip():
         logger.warning("Stripe webhook rejected at route: verification secrets not configured.")
         raise HTTPException(401, "Stripe webhook verification is not configured.")
 
@@ -103,6 +117,7 @@ async def create_paypal_order(
     user: dict = Depends(require_auth),
 ) -> PayPalOrderResponse:
     """Create a PayPal order for a credit pack."""
+    _reject_unsupported_redirect_url(body)
     ps = get_payment_service()
     try:
         res = await ps.create_paypal_order(user["id"], body.pack_id)
@@ -147,6 +162,7 @@ async def create_btcpay_invoice(
     user: dict = Depends(require_auth),
 ) -> BTCPayInvoiceResponse:
     """Create a BTCPay Server invoice for a credit pack."""
+    _reject_unsupported_redirect_url(body)
     ps = get_payment_service()
     try:
         res = await ps.create_btcpay_invoice(user["id"], body.pack_id)
@@ -166,7 +182,7 @@ async def create_btcpay_invoice(
 async def btcpay_webhook(request: Request) -> WebhookResponse:
     """BTCPay Server webhook handler."""
     settings = config.get_settings()
-    if not settings.BTCPAY_WEBHOOK_SECRET:
+    if not settings.BTCPAY_WEBHOOK_SECRET.strip():
         logger.warning("BTCPay webhook rejected at route: webhook secret not configured.")
         raise HTTPException(401, "BTCPay webhook verification is not configured.")
 

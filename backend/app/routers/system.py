@@ -11,6 +11,7 @@ from fastapi import APIRouter, Request
 from fastapi.responses import JSONResponse
 
 from app import config, database, state
+from app.http_utils import sanitize_log_value
 from app.schemas import ConfigResponse, ConfigUpdate, HealthResponse
 
 logger = logging.getLogger(__name__)
@@ -18,6 +19,7 @@ logger = logging.getLogger(__name__)
 router = APIRouter(tags=["System"])
 
 _HEALTH_PROBE_TIMEOUT_SECONDS = 3.0
+_VALID_CHROMA_STATUSES = frozenset({"ok", "degraded", "busy", "error", "uninitialised"})
 
 
 @lru_cache(maxsize=1)
@@ -44,22 +46,33 @@ async def _probe_chroma(memory_manager: object) -> str:
         if callable(astatus):
             res = astatus()
             if inspect.isawaitable(res):
-                return str(await asyncio.wait_for(res, timeout=_HEALTH_PROBE_TIMEOUT_SECONDS))
-            return str(res)
-        status_fn = getattr(memory_manager, "status", None)
-        if callable(status_fn):
-            res = await asyncio.wait_for(
-                asyncio.to_thread(status_fn),
-                timeout=_HEALTH_PROBE_TIMEOUT_SECONDS,
-            )
-            return str(res)
+                raw_status = str(await asyncio.wait_for(res, timeout=_HEALTH_PROBE_TIMEOUT_SECONDS))
+            else:
+                raw_status = str(res)
+        else:
+            status_fn = getattr(memory_manager, "status", None)
+            if callable(status_fn):
+                raw_status = str(
+                    await asyncio.wait_for(
+                        asyncio.to_thread(status_fn),
+                        timeout=_HEALTH_PROBE_TIMEOUT_SECONDS,
+                    )
+                )
+            else:
+                return "uninitialised"
     except (asyncio.TimeoutError, TimeoutError):
         logger.warning("ChromaDB health probe timed out.")
         return "error"
     except Exception:
         logger.warning("ChromaDB health probe failed.", exc_info=True)
         return "error"
-    return "uninitialised"
+    if raw_status not in _VALID_CHROMA_STATUSES:
+        logger.warning(
+            "ChromaDB health probe returned unexpected status=%r; treating as error.",
+            sanitize_log_value(raw_status, 64),
+        )
+        return "error"
+    return raw_status
 
 
 @router.get("/api/health", response_model=HealthResponse)
@@ -82,7 +95,9 @@ async def health_check(request: Request) -> HealthResponse | JSONResponse:
     mm = state.get_memory_manager(request.app)
     chroma_status = await _probe_chroma(mm)
     database_status = "ok" if db_ok else "error"
-    chroma_unhealthy = mm is not None and chroma_status in {"error", "degraded"}
+    # Lock contention and a false heartbeat degrade recall, but do not make the
+    # whole API unready. Only a real Chroma probe error fails health.
+    chroma_unhealthy = mm is not None and chroma_status == "error"
     stt_mode = state.get_stt_mode(request.app)
 
     if not db_ok or chroma_unhealthy:

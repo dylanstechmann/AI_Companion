@@ -10,6 +10,7 @@ import json
 import logging
 from pathlib import Path
 import re
+from typing import Literal
 import uuid
 
 from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, Request, UploadFile
@@ -68,6 +69,43 @@ def _accepts_kwarg(params: dict[str, inspect.Parameter], name: str) -> bool:
     )
 
 
+_LEGACY_RESERVED_EVENT_TYPES = frozenset({"chat_pdfs", "chat_affection", "chat_emotion"})
+
+
+def _legacy_line_needs_json_envelope(line: str) -> bool:
+    """Return True if a raw SSE line could be misparsed as a control/error frame."""
+    stripped = line.strip()
+    if stripped == "[DONE]":
+        return True
+    if stripped.startswith("{") and stripped.endswith("}"):
+        try:
+            parsed = json.loads(stripped)
+        except json.JSONDecodeError:
+            return False
+        if isinstance(parsed, dict) and (
+            "error" in parsed
+            or "text" in parsed
+            or "content" in parsed
+            or "delta" in parsed
+            or parsed.get("type") in _LEGACY_RESERVED_EVENT_TYPES
+        ):
+            return True
+    return False
+
+
+def _format_legacy_sse_chunk(chunk: str) -> str:
+    """Format a text chunk for legacy SSE without allowing terminator/error spoofing."""
+    normalized_chunk = chunk.replace("\r\n", "\n").replace("\r", "\n")
+    lines = normalized_chunk.split("\n")
+    if _legacy_line_needs_json_envelope(normalized_chunk) or any(
+        _legacy_line_needs_json_envelope(line) for line in lines
+    ):
+        return f"data: {json.dumps({'text': normalized_chunk})}\n\n"
+    # Keep one SSE event with a data line per source line so multiline text
+    # cannot escape into control frames.
+    return "".join(f"data: {line}\n" for line in lines) + "\n"
+
+
 def _stream_chat_response(
     *,
     llm_service,
@@ -78,6 +116,7 @@ def _stream_chat_response(
     user_id: int,
     reservation: UsageReservation,
     model: str,
+    stream_format: str = "json",
     persist_image_url: str | None = None,
     orphan_file: Path | None = None,
 ) -> StreamingResponse:
@@ -121,11 +160,15 @@ def _stream_chat_response(
             async with aclosing(llm_service.stream_chat(**stream_kwargs)) as stream_gen:
                 async for chunk in stream_gen:
                     if isinstance(chunk, ChatStreamEvent):
-                        yield f"data: {chunk.model_dump_json()}\n\n"
+                        if stream_format == "json":
+                            yield f"data: {chunk.model_dump_json()}\n\n"
                         continue
                     if chunk.strip():
                         yielded_chunks += 1
-                    yield f"data: {json.dumps({'text': chunk})}\n\n"
+                    if stream_format == "json":
+                        yield f"data: {json.dumps({'text': chunk})}\n\n"
+                    else:
+                        yield _format_legacy_sse_chunk(chunk)
             if yielded_chunks > 0:
                 mark_turn_saved()
                 await reservation.commit()
@@ -147,7 +190,8 @@ def _stream_chat_response(
                 )
                 await reservation.refund()
                 yield f"data: {json.dumps({'error': 'The reply came back empty, so it was not charged. Please try again.'})}\n\n"
-            yield "data: [DONE]\n\n"
+            if stream_format == "json":
+                yield "data: [DONE]\n\n"
         except Exception as exc:
             await reservation.refund()
             logger.exception(
@@ -163,7 +207,8 @@ def _stream_chat_response(
                 else "Chat generation failed. Please try again."
             )
             yield f"data: {json.dumps({'error': error})}\n\n"
-            yield "data: [DONE]\n\n"
+            if stream_format == "json":
+                yield "data: [DONE]\n\n"
         finally:
             _cleanup_orphan()
             if not reservation.settled:
@@ -194,20 +239,30 @@ async def list_messages(
         100,
         ge=1,
         le=200,
-        description="Maximum number of messages to return (1–200), selected from newest first and returned in chronological order.",
+        description="Maximum number of messages to return (1–200) within the selected ordering.",
     ),
     offset: int = Query(
         0,
         ge=0,
-        description="Number of most-recent messages to skip when paginating backwards through history.",
+        description="Messages to skip within the selected ordering.",
+    ),
+    order: Literal["legacy", "newest"] = Query(
+        "newest",
+        description="'newest' is the default newest-window pagination; 'legacy' opts into oldest-first limit/offset pagination.",
     ),
     user: dict = Depends(require_auth),
 ) -> list[dict]:
-    """Return bounded conversation history for a character (newest-first windowing, chronological output)."""
+    """Return bounded conversation history with explicit legacy or newest-first pagination."""
     char = await get_character(character_id)
     if char is None:
         raise HTTPException(404, "Character not found.")
-    return await get_messages(character_id, limit=limit, offset=offset, pdf_owner_id=user["id"])
+    return await get_messages(
+        character_id,
+        limit=limit,
+        offset=offset,
+        pdf_owner_id=user["id"],
+        newest_first=order == "newest",
+    )
 
 
 @router.post("/api/chat")
@@ -216,7 +271,7 @@ async def chat(
     request: Request,
     user: dict = Depends(require_auth),
 ) -> StreamingResponse:
-    """Stream a chat response as JSON-framed Server-Sent Events."""
+    """Stream JSON SSE (default) or newline-safe raw text via stream_format='legacy'."""
     llm_service = _require_chat_service(request)
 
     char = await get_character(body.character_id)
@@ -262,6 +317,7 @@ async def chat(
         user_id=user["id"],
         reservation=reservation,
         model=model,
+        stream_format=body.stream_format,
     )
 
 
@@ -271,6 +327,7 @@ async def chat_with_image(
     file: UploadFile = File(...),
     character_id: int = Form(1),
     message: str = Form("What's in this image?", max_length=32_000),
+    stream_format: Literal["legacy", "json"] = Form("json"),
     user: dict = Depends(require_auth),
 ) -> StreamingResponse:
     """Accept an image upload + text prompt and stream the vision-model response."""
@@ -326,6 +383,7 @@ async def chat_with_image(
         user_id=user["id"],
         reservation=reservation,
         model=(char.get("model_override") or "").strip() or settings.LLM_MODEL,
+        stream_format=stream_format,
         orphan_file=target_path,
     )
 

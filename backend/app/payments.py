@@ -343,8 +343,8 @@ class PaymentService:
         price_cents = int(round(pack["price_usd"] * 100))
         base_url = getattr(settings, "APP_BASE_URL", "http://localhost:3000").rstrip("/")
 
-        stripe_secret_key = getattr(settings, "STRIPE_SECRET_KEY", "")
-        stripe_webhook_secret = getattr(settings, "STRIPE_WEBHOOK_SECRET", "")
+        stripe_secret_key = (getattr(settings, "STRIPE_SECRET_KEY", "") or "").strip()
+        stripe_webhook_secret = (getattr(settings, "STRIPE_WEBHOOK_SECRET", "") or "").strip()
         if not stripe_secret_key or not stripe_webhook_secret:
             if not self._is_mock_allowed(settings):
                 raise HTTPException(503, "Payment provider is not configured.")
@@ -453,8 +453,8 @@ class PaymentService:
     async def handle_stripe_webhook(self, payload_str: str, signature: str) -> dict[str, Any]:
         """Verify and process Stripe webhook events (fail-closed)."""
         settings = self._settings()
-        stripe_secret_key = getattr(settings, "STRIPE_SECRET_KEY", "")
-        stripe_webhook_secret = getattr(settings, "STRIPE_WEBHOOK_SECRET", "")
+        stripe_secret_key = (getattr(settings, "STRIPE_SECRET_KEY", "") or "").strip()
+        stripe_webhook_secret = (getattr(settings, "STRIPE_WEBHOOK_SECRET", "") or "").strip()
         if not stripe_secret_key or not stripe_webhook_secret:
             logger.warning("Stripe webhook rejected: webhook verification not configured.")
             raise HTTPException(401, "Stripe webhook verification is not configured.")
@@ -471,11 +471,54 @@ class PaymentService:
             logger.warning("Stripe webhook rejected: event payload is not a JSON object.")
             raise HTTPException(400, "Invalid Stripe event payload.")
 
-        event_type = event.get("type")
-        if event_type != "checkout.session.completed":
+        raw_event_type = event.get("type")
+        event_type = raw_event_type if isinstance(raw_event_type, str) else ""
+        if event_type in {"checkout.session.async_payment_failed", "checkout.session.expired"}:
+            event_data = event.get("data")
+            failed_session = event_data.get("object", {}) if isinstance(event_data, dict) else {}
+            raw_failed_session_id = failed_session.get("id") if isinstance(failed_session, dict) else None
+            try:
+                failed_session_id = _validate_id(raw_failed_session_id, "session_id")
+            except ValueError as exc:
+                logger.warning("Stripe failure webhook rejected: invalid session_id format.")
+                raise HTTPException(400, str(exc)) from exc
+            failure_status = "expired" if event_type == "checkout.session.expired" else "failed"
+            marked_failed = await database.fail_payment(
+                failed_session_id, "stripe", status=failure_status
+            )
+            local_payment = await database.get_payment_by_invoice(failed_session_id)
+            log_failure = logger.info if event_type == "checkout.session.expired" else logger.warning
+            log_failure(
+                "Stripe session failure event | event_type=%s event_id=%s session_id=%s livemode=%s record_found=%s user_id=%s pack_id=%s marked=%s local_status=%s",
+                sanitize_log_value(event_type, 64),
+                sanitize_log_value(event.get("id"), 128),
+                sanitize_log_value(failed_session_id, 128),
+                sanitize_log_value(event.get("livemode"), 8),
+                local_payment is not None,
+                local_payment.get("user_id") if local_payment else None,
+                local_payment.get("pack_id") if local_payment else None,
+                marked_failed,
+                local_payment.get("status") if local_payment else "not_found",
+            )
+            return {
+                "processed": True,
+                "message": (
+                    "Session expiration recorded"
+                    if event_type == "checkout.session.expired"
+                    else "Async payment failure recorded"
+                ),
+            }
+        if event_type not in {"checkout.session.completed", "checkout.session.async_payment_succeeded"}:
+            logger.info(
+                "Stripe webhook ignored event type | event_type=%s event_id=%s livemode=%s",
+                sanitize_log_value(event_type, 64),
+                sanitize_log_value(event.get("id"), 128),
+                sanitize_log_value(event.get("livemode"), 8),
+            )
             return {"processed": True, "message": "Ignored event type"}
 
-        session_obj = event.get("data", {}).get("object", {})
+        event_data = event.get("data")
+        session_obj = event_data.get("object", {}) if isinstance(event_data, dict) else {}
         raw_session_id = session_obj.get("id") if isinstance(session_obj, dict) else None
         try:
             session_id = _validate_id(raw_session_id, "session_id")
@@ -559,7 +602,9 @@ class PaymentService:
 
     async def _get_paypal_token(self, settings: Any) -> str:
         base_url = self._paypal_base_url(settings)
-        cache_key = (base_url, settings.PAYPAL_CLIENT_ID, settings.PAYPAL_SECRET)
+        client_id = (getattr(settings, "PAYPAL_CLIENT_ID", "") or "").strip()
+        secret = (getattr(settings, "PAYPAL_SECRET", "") or "").strip()
+        cache_key = (base_url, client_id, secret)
         now = time.monotonic()
         if (
             self._paypal_token
@@ -580,7 +625,7 @@ class PaymentService:
             client = await self._get_client()
             token_url = f"{base_url}/v1/oauth2/token"
             headers = {"Accept": "application/json", "Accept-Language": "en_US"}
-            auth = (settings.PAYPAL_CLIENT_ID, settings.PAYPAL_SECRET)
+            auth = (client_id, secret)
             data = {"grant_type": "client_credentials"}
 
             resp = await client.post(token_url, headers=headers, auth=auth, data=data)
@@ -645,8 +690,8 @@ class PaymentService:
         base_app_url = getattr(settings, "APP_BASE_URL", "http://localhost:3000").rstrip("/")
         paypal_mode = getattr(settings, "PAYPAL_MODE", "sandbox").lower()
 
-        paypal_client_id = getattr(settings, "PAYPAL_CLIENT_ID", "")
-        paypal_secret = getattr(settings, "PAYPAL_SECRET", "")
+        paypal_client_id = (getattr(settings, "PAYPAL_CLIENT_ID", "") or "").strip()
+        paypal_secret = (getattr(settings, "PAYPAL_SECRET", "") or "").strip()
         if not paypal_client_id or not paypal_secret:
             if not self._is_mock_allowed(settings):
                 raise HTTPException(503, "Payment provider is not configured.")
@@ -749,8 +794,8 @@ class PaymentService:
             return {"status": "already_processed", "credits": 0}
 
         settings = self._settings()
-        paypal_client_id = getattr(settings, "PAYPAL_CLIENT_ID", "")
-        paypal_secret = getattr(settings, "PAYPAL_SECRET", "")
+        paypal_client_id = (getattr(settings, "PAYPAL_CLIENT_ID", "") or "").strip()
+        paypal_secret = (getattr(settings, "PAYPAL_SECRET", "") or "").strip()
 
         if not paypal_client_id or not paypal_secret:
             if not self._is_mock_allowed(settings) or not order_id.startswith("paypal-mock-"):
@@ -840,10 +885,10 @@ class PaymentService:
         price_cents = int(round(price_usd * 100))
         base_app_url = getattr(settings, "APP_BASE_URL", "http://localhost:3000").rstrip("/")
 
-        btcpay_url = getattr(settings, "BTCPAY_URL", "").rstrip("/")
-        btcpay_api_key = getattr(settings, "BTCPAY_API_KEY", "")
-        btcpay_store_id = getattr(settings, "BTCPAY_STORE_ID", "")
-        btcpay_webhook_secret = getattr(settings, "BTCPAY_WEBHOOK_SECRET", "")
+        btcpay_url = (getattr(settings, "BTCPAY_URL", "") or "").strip().rstrip("/")
+        btcpay_api_key = (getattr(settings, "BTCPAY_API_KEY", "") or "").strip()
+        btcpay_store_id = (getattr(settings, "BTCPAY_STORE_ID", "") or "").strip()
+        btcpay_webhook_secret = (getattr(settings, "BTCPAY_WEBHOOK_SECRET", "") or "").strip()
         if (
             not btcpay_url
             or not btcpay_api_key
@@ -935,7 +980,7 @@ class PaymentService:
     async def handle_btcpay_webhook(self, payload_str: str, signature: str) -> dict[str, Any]:
         """Verify BTCPay webhook signature (fail-closed) and atomically credit user."""
         settings = self._settings()
-        secret = getattr(settings, "BTCPAY_WEBHOOK_SECRET", "")
+        secret = (getattr(settings, "BTCPAY_WEBHOOK_SECRET", "") or "").strip()
         if not secret:
             logger.warning("BTCPay webhook rejected: webhook verification not configured.")
             raise HTTPException(401, "BTCPay webhook verification is not configured.")
@@ -964,12 +1009,42 @@ class PaymentService:
             logger.warning("BTCPay webhook rejected: payload is not a JSON object.")
             raise HTTPException(400, "Invalid BTCPay webhook payload.")
 
-        event_type = payload.get("type", "")
-        if event_type not in {"InvoiceSettled", "InvoiceCompleted"}:
-            return {"processed": True, "message": "Ignored or already processed"}
-
+        raw_event_type = payload.get("type", "")
+        event_type = raw_event_type if isinstance(raw_event_type, str) else ""
         invoice_data = payload.get("invoice") if isinstance(payload.get("invoice"), dict) else {}
         raw_invoice_id = invoice_data.get("id") or payload.get("invoiceId")
+        if event_type in {"InvoiceExpired", "InvoiceInvalid", "InvoicePaymentFailed"}:
+            try:
+                invoice_id = _validate_id(raw_invoice_id, "invoice_id")
+            except ValueError as exc:
+                logger.warning("BTCPay failure webhook rejected: invalid invoice_id format.")
+                raise HTTPException(400, str(exc)) from exc
+            failure_status = "expired" if event_type == "InvoiceExpired" else "failed"
+            marked_failed = await database.fail_payment(
+                invoice_id, "btcpay", status=failure_status
+            )
+            local_payment = await database.get_payment_by_invoice(invoice_id)
+            log_failure = logger.info if event_type == "InvoiceExpired" else logger.warning
+            log_failure(
+                "BTCPay invoice failure event | event_type=%s invoice_id=%s delivery_id=%s record_found=%s user_id=%s pack_id=%s marked=%s local_status=%s",
+                sanitize_log_value(event_type, 64),
+                sanitize_log_value(invoice_id, 128),
+                sanitize_log_value(payload.get("deliveryId") or payload.get("id"), 128),
+                local_payment is not None,
+                local_payment.get("user_id") if local_payment else None,
+                local_payment.get("pack_id") if local_payment else None,
+                marked_failed,
+                local_payment.get("status") if local_payment else "not_found",
+            )
+            return {"processed": True, "message": "Invoice failure recorded"}
+        if event_type not in {"InvoiceSettled", "InvoiceCompleted"}:
+            logger.info(
+                "BTCPay webhook ignored event type | event_type=%s delivery_id=%s",
+                sanitize_log_value(event_type, 64),
+                sanitize_log_value(payload.get("deliveryId") or payload.get("id"), 128),
+            )
+            return {"processed": True, "message": "Ignored or already processed"}
+
         try:
             invoice_id = _validate_id(raw_invoice_id, "invoice_id")
         except ValueError as exc:
@@ -1097,8 +1172,8 @@ class PaymentService:
             return {"status": "not_found"}
 
         settings = self._settings()
-        paypal_client_id = getattr(settings, "PAYPAL_CLIENT_ID", "")
-        paypal_secret = getattr(settings, "PAYPAL_SECRET", "")
+        paypal_client_id = (getattr(settings, "PAYPAL_CLIENT_ID", "") or "").strip()
+        paypal_secret = (getattr(settings, "PAYPAL_SECRET", "") or "").strip()
 
         if (
             payment.get("provider") in ("paypal", "unknown")
