@@ -1,12 +1,19 @@
 import { apiFetch, readErrorDetail } from '../api.js';
 import { validateCheckoutUrl } from '../utils/streamAndUi.js';
+import {
+  classifyInvoiceStatus,
+  clearPendingPaymentIfMatches,
+  extractInvoiceId,
+  isTerminalInvoiceHttpStatus,
+  readPendingPayment,
+  writePendingPayment,
+} from '../utils/paymentSession.js';
 import useDialogFocus from '../hooks/useDialogFocus.js';
-import { useState, useEffect, useRef, useCallback } from 'react';
+import { useState, useEffect, useRef, useCallback, useMemo } from 'react';
 import { X, Zap, Check, Loader, CreditCard, DollarSign } from 'lucide-react';
 
 const POLL_INTERVAL_MS = 4000;
 const MAX_POLL_ATTEMPTS = 150; // 10 minutes
-const TERMINAL_FAILURE_STATUSES = new Set(['failed', 'expired', 'canceled', 'cancelled', 'not_found', 'error']);
 
 const PACK_FEATURES = {
   starter: ['Credit/Debit, PayPal, BTC', 'No expiration'],
@@ -62,7 +69,7 @@ const DEFAULT_PACKS = [
   },
 ];
 
-export default function PaymentModal({ onClose }) {
+export default function PaymentModal({ onClose, userId }) {
   const [packs, setPacks] = useState(DEFAULT_PACKS);
   const [selectedPack, setSelectedPack] = useState('starter');
   const [paymentMethod, setPaymentMethod] = useState('stripe'); // stripe | paypal | btcpay
@@ -92,6 +99,13 @@ export default function PaymentModal({ onClose }) {
       abortRef.current.abort();
       abortRef.current = null;
     }
+  }, []);
+
+  // Separate from clearPolling: unmount/close keeps the persisted invoice so it
+  // can be restored on reopen. Only settled/explicitly cancelled payments drop it,
+  // and only when the stored record still belongs to this invoice.
+  const clearPersistedPending = useCallback((pendingInvoiceId) => {
+    clearPendingPaymentIfMatches(pendingInvoiceId);
   }, []);
 
   const fetchBalance = useCallback(async () => {
@@ -164,6 +178,10 @@ export default function PaymentModal({ onClose }) {
         if (!res.ok) {
           if (res.status >= 400 && res.status < 500) {
             const detail = await readErrorDetail(res, 'Could not verify payment status');
+            if (!mountedRef.current || activeInvoiceRef.current !== invoiceId) return;
+            if (isTerminalInvoiceHttpStatus(res.status)) {
+              clearPersistedPending(invoiceId);
+            }
             clearPolling();
             if (mountedRef.current) {
               setStatus('error');
@@ -175,14 +193,17 @@ export default function PaymentModal({ onClose }) {
           const data = await res.json();
           if (!mountedRef.current || activeInvoiceRef.current !== invoiceId) return;
           const s = (data.status || '').toLowerCase();
-          if (s === 'paid' || s === 'confirmed' || s === 'complete' || s === 'completed') {
+          const outcome = classifyInvoiceStatus(s);
+          if (outcome === 'paid') {
             clearPolling();
+            clearPersistedPending(invoiceId);
             setStatus('paid');
             fetchBalance();
             return;
           }
-          if (TERMINAL_FAILURE_STATUSES.has(s)) {
+          if (outcome === 'terminal') {
             clearPolling();
+            clearPersistedPending(invoiceId);
             setStatus('error');
             setError(`Payment ${s.replace('_', ' ')}. You can choose another pack or try again.`);
             return;
@@ -202,14 +223,36 @@ export default function PaymentModal({ onClose }) {
     };
 
     pollTimerRef.current = setTimeout(runPoll, delayMs);
-  }, [clearPolling, fetchBalance]);
+  }, [clearPolling, clearPersistedPending, fetchBalance]);
 
-  const startPolling = useCallback((invoiceId) => {
+  const startPolling = useCallback((invoiceId, delayMs = POLL_INTERVAL_MS) => {
     clearPolling();
     activeInvoiceRef.current = invoiceId;
     pollAttemptsRef.current = 0;
-    schedulePoll(invoiceId, POLL_INTERVAL_MS);
+    schedulePoll(invoiceId, delayMs);
   }, [clearPolling, schedulePoll]);
+
+  // Reopening the modal restores a pending invoice for the same user and checks
+  // it immediately. The checkout URL is shown as a link, never auto-opened.
+  const knownPackIds = useMemo(() => new Set(DEFAULT_PACKS.map((p) => p.id)), []);
+  useEffect(() => {
+    const record = readPendingPayment(undefined, userId);
+    if (!record) return;
+
+    if (record.packId && knownPackIds.has(record.packId)) {
+      setSelectedPack(record.packId);
+    }
+    if (record.method) {
+      setPaymentMethod(record.method);
+    }
+    setInvoice({
+      invoice_id: record.invoiceId,
+      checkout_url: record.checkoutUrl || undefined,
+      mock: record.mock,
+    });
+    setStatus('pending');
+    startPolling(record.invoiceId, 0);
+  }, [userId, knownPackIds, startPolling]);
 
   // Resume polling immediately when the user returns from the external checkout tab
   useEffect(() => {
@@ -224,11 +267,13 @@ export default function PaymentModal({ onClose }) {
   }, [schedulePoll]);
 
   const handleCancelPending = useCallback(() => {
+    const pendingInvoiceId = activeInvoiceRef.current;
     clearPolling();
+    clearPersistedPending(pendingInvoiceId);
     setStatus('idle');
     setInvoice(null);
     setError('');
-  }, [clearPolling]);
+  }, [clearPolling, clearPersistedPending]);
 
   const handlePurchase = async () => {
     setError('');
@@ -265,18 +310,35 @@ export default function PaymentModal({ onClose }) {
       const data = await res.json();
       if (!mountedRef.current) return;
 
-      setInvoice(data);
+      const nextInvoiceId = extractInvoiceId(data);
+      if (!nextInvoiceId) {
+        setInvoice(null);
+        setStatus('error');
+        setError('Payment provider did not return a usable invoice ID. Please try again.');
+        return;
+      }
 
-      const nextInvoiceId = data.session_id || data.order_id || data.invoice_id || data.id;
       const checkoutUrl = validateCheckoutUrl(data.checkout_url || data.payment_url);
+      const nextIsMock = Boolean(
+        data.mock === true || data.mode === 'mock' || String(nextInvoiceId).includes('-mock-')
+      );
+
+      setInvoice(data);
 
       if (checkoutUrl) {
         window.open(checkoutUrl, '_blank', 'noopener,noreferrer');
       }
 
-      if (nextInvoiceId) {
-        startPolling(nextInvoiceId);
-      }
+      writePendingPayment({
+        invoiceId: nextInvoiceId,
+        checkoutUrl,
+        mock: nextIsMock,
+        packId: selectedPack,
+        method: paymentMethod,
+        createdAt: Date.now(),
+        userId,
+      });
+      startPolling(nextInvoiceId);
     } catch (err) {
       if (err.name !== 'AbortError' && mountedRef.current) {
         setError(err.message || 'Purchase checkout failed');
@@ -285,7 +347,7 @@ export default function PaymentModal({ onClose }) {
     }
   };
 
-  const invoiceId = invoice?.session_id || invoice?.order_id || invoice?.invoice_id || invoice?.id;
+  const invoiceId = extractInvoiceId(invoice);
   const safeCheckoutUrl = validateCheckoutUrl(invoice?.checkout_url || invoice?.payment_url);
   const isMockInvoice = Boolean(
     invoice &&
@@ -308,6 +370,7 @@ export default function PaymentModal({ onClose }) {
       if (mountedRef.current) {
         setStatus('paid');
         clearPolling();
+        clearPersistedPending(invoiceId);
         fetchBalance();
       }
     } catch (err) {

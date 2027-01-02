@@ -1,6 +1,7 @@
 import { apiFetch, getSession, setSession, subscribeSession, readErrorDetail } from './api.js';
 import { useState, useEffect, useCallback, useRef } from 'react';
 import { loadStageMode, saveStageMode } from './utils/stage.js';
+import { clearPendingPayment } from './utils/paymentSession.js';
 import { X } from 'lucide-react';
 import Sidebar from './components/Sidebar.jsx';
 import ChatArea from './components/ChatArea.jsx';
@@ -69,6 +70,7 @@ export default function App() {
   }, []);
 
   const handleLogout = useCallback(() => {
+    clearPendingPayment();
     setSession(null);
     setCharacters([]);
     setSelectedCharacterId(null);
@@ -320,7 +322,7 @@ export default function App() {
       {showResearch && <ResearchPanel onClose={closeResearch} />}
       {showSkills && <SkillsPanel isOpen={showSkills} onClose={closeSkills} />}
       {showBrowser && <BrowserView isOpen={showBrowser} onClose={closeBrowser} />}
-      {showPayment && <PaymentModal onClose={closePayment} />}
+      {showPayment && <PaymentModal key={user?.id} onClose={closePayment} userId={user?.id} />}
       {showCreateModal && (
         <CreateCharacterModal
           onClose={closeCreateModal}
