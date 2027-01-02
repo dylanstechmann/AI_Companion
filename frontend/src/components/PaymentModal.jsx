@@ -6,6 +6,7 @@ import {
   extractInvoiceId,
   isTerminalInvoiceHttpStatus,
   readPendingPayment,
+  resolveSelectedPack,
   writePendingPayment,
 } from '../utils/paymentSession.js';
 import useDialogFocus from '../hooks/useDialogFocus.js';
@@ -81,6 +82,9 @@ export default function PaymentModal({ onClose, userId }) {
   const [isSettlingMock, setIsSettlingMock] = useState(false);
 
   const modalRef = useRef(null);
+  const successRef = useRef(null);
+  const packButtonRefs = useRef({});
+  const focusTimerRef = useRef(null);
   const pollTimerRef = useRef(null);
   const abortRef = useRef(null);
   const activeInvoiceRef = useRef(null);
@@ -88,6 +92,17 @@ export default function PaymentModal({ onClose, userId }) {
   const mountedRef = useRef(true);
 
   useDialogFocus(modalRef, true, onClose);
+
+  useEffect(() => {
+    if (status === 'paid') successRef.current?.focus();
+  }, [status]);
+
+  useEffect(() => () => {
+    if (focusTimerRef.current) {
+      clearTimeout(focusTimerRef.current);
+      focusTimerRef.current = null;
+    }
+  }, []);
 
   const clearPolling = useCallback(() => {
     activeInvoiceRef.current = null;
@@ -137,7 +152,9 @@ export default function PaymentModal({ onClose, userId }) {
       .then((res) => (res.ok ? res.json() : null))
       .then((data) => {
         if (mountedRef.current && data?.packs) {
-          setPacks(buildPackList(data.packs));
+          const nextPacks = buildPackList(data.packs);
+          setPacks(nextPacks);
+          setSelectedPack((current) => resolveSelectedPack(nextPacks, current) || current);
         }
       })
       .catch(() => {
@@ -275,14 +292,39 @@ export default function PaymentModal({ onClose, userId }) {
     setError('');
   }, [clearPolling, clearPersistedPending]);
 
+  const handleBuyAnother = useCallback(() => {
+    clearPolling();
+    setStatus('idle');
+    setInvoice(null);
+    setError('');
+    if (focusTimerRef.current) {
+      clearTimeout(focusTimerRef.current);
+    }
+    focusTimerRef.current = setTimeout(() => {
+      focusTimerRef.current = null;
+      if (!mountedRef.current) return;
+      const target =
+        packButtonRefs.current[selectedPack] ||
+        Object.values(packButtonRefs.current).find(Boolean);
+      target?.focus();
+    }, 0);
+  }, [clearPolling, selectedPack]);
+
   const handlePurchase = async () => {
+    if (focusTimerRef.current) {
+      clearTimeout(focusTimerRef.current);
+      focusTimerRef.current = null;
+    }
+    const pack = packs.find((p) => p.id === selectedPack);
+    if (!pack) {
+      setError('Please select a valid credit pack.');
+      return;
+    }
+
     setError('');
     setStatus('pending');
     setInvoice(null);
     clearPolling();
-
-    const pack = packs.find((p) => p.id === selectedPack);
-    if (!pack) return;
 
     const controller = new AbortController();
     abortRef.current = controller;
@@ -427,11 +469,15 @@ export default function PaymentModal({ onClose, userId }) {
         <div className="payment-plans">
           {packs.map((pack) => (
             <button
+              ref={(el) => {
+                if (el) packButtonRefs.current[pack.id] = el;
+                else delete packButtonRefs.current[pack.id];
+              }}
               type="button"
               key={pack.id}
               className={`payment-plan-card ${selectedPack === pack.id ? 'selected' : ''}`}
               onClick={() => !isPending && setSelectedPack(pack.id)}
-              disabled={isPending}
+              disabled={isPending || status === 'paid'}
               aria-pressed={selectedPack === pack.id}
             >
               <div className="payment-plan-header">
@@ -457,12 +503,12 @@ export default function PaymentModal({ onClose, userId }) {
           ))}
         </div>
 
-        <div style={{ marginTop: '10px' }}>
+        <div style={{ marginTop: '10px' }} role="group" aria-label="Select Payment Method">
           <span className="settings-field-label">Select Payment Method</span>
           <div style={{ display: 'grid', gridTemplateColumns: 'repeat(3, 1fr)', gap: '10px', marginTop: '5px' }}>
             <button
               type="button"
-              disabled={isPending}
+              disabled={isPending || status === 'paid'}
               aria-pressed={paymentMethod === 'stripe'}
               onClick={() => setPaymentMethod('stripe')}
               style={{
@@ -475,8 +521,8 @@ export default function PaymentModal({ onClose, userId }) {
                 background: paymentMethod === 'stripe' ? 'var(--bg-glass-hover)' : 'var(--bg-glass)',
                 border: paymentMethod === 'stripe' ? '2px solid var(--accent-tertiary)' : '1px solid var(--border-glass)',
                 color: 'var(--text-primary)',
-                cursor: isPending ? 'not-allowed' : 'pointer',
-                opacity: isPending ? 0.6 : 1,
+                cursor: isPending || status === 'paid' ? 'not-allowed' : 'pointer',
+                opacity: isPending || status === 'paid' ? 0.6 : 1,
               }}
             >
               <CreditCard size={20} />
@@ -484,7 +530,7 @@ export default function PaymentModal({ onClose, userId }) {
             </button>
             <button
               type="button"
-              disabled={isPending}
+              disabled={isPending || status === 'paid'}
               aria-pressed={paymentMethod === 'paypal'}
               onClick={() => setPaymentMethod('paypal')}
               style={{
@@ -497,8 +543,8 @@ export default function PaymentModal({ onClose, userId }) {
                 background: paymentMethod === 'paypal' ? 'var(--bg-glass-hover)' : 'var(--bg-glass)',
                 border: paymentMethod === 'paypal' ? '2px solid var(--accent-tertiary)' : '1px solid var(--border-glass)',
                 color: 'var(--text-primary)',
-                cursor: isPending ? 'not-allowed' : 'pointer',
-                opacity: isPending ? 0.6 : 1,
+                cursor: isPending || status === 'paid' ? 'not-allowed' : 'pointer',
+                opacity: isPending || status === 'paid' ? 0.6 : 1,
               }}
             >
               <span style={{ fontSize: '20px', lineHeight: 1 }} aria-hidden="true">🅿️</span>
@@ -506,7 +552,7 @@ export default function PaymentModal({ onClose, userId }) {
             </button>
             <button
               type="button"
-              disabled={isPending}
+              disabled={isPending || status === 'paid'}
               aria-pressed={paymentMethod === 'btcpay'}
               onClick={() => setPaymentMethod('btcpay')}
               style={{
@@ -519,8 +565,8 @@ export default function PaymentModal({ onClose, userId }) {
                 background: paymentMethod === 'btcpay' ? 'var(--bg-glass-hover)' : 'var(--bg-glass)',
                 border: paymentMethod === 'btcpay' ? '2px solid var(--accent-tertiary)' : '1px solid var(--border-glass)',
                 color: 'var(--text-primary)',
-                cursor: isPending ? 'not-allowed' : 'pointer',
-                opacity: isPending ? 0.6 : 1,
+                cursor: isPending || status === 'paid' ? 'not-allowed' : 'pointer',
+                opacity: isPending || status === 'paid' ? 0.6 : 1,
               }}
             >
               <span style={{ fontSize: '20px', lineHeight: 1 }} aria-hidden="true">⚡</span>
@@ -531,7 +577,7 @@ export default function PaymentModal({ onClose, userId }) {
 
         <button
           type="button"
-          onClick={handlePurchase}
+          onClick={status === 'paid' ? onClose : handlePurchase}
           disabled={isPending}
           className="settings-save-btn"
           style={{ width: '100%', marginTop: '15px', padding: '12px', justifyContent: 'center' }}
@@ -541,6 +587,8 @@ export default function PaymentModal({ onClose, userId }) {
               <Loader size={18} className="spin" />
               <span style={{ marginLeft: '10px' }}>Waiting for payment...</span>
             </>
+          ) : status === 'paid' ? (
+            'Done'
           ) : (
             'Purchase Credits'
           )}
@@ -596,7 +644,10 @@ export default function PaymentModal({ onClose, userId }) {
         )}
 
         {status === 'paid' && (
+          <>
           <div
+            ref={successRef}
+            tabIndex={-1}
             role="status"
             aria-live="polite"
             className="payment-status payment-paid"
@@ -618,6 +669,10 @@ export default function PaymentModal({ onClose, userId }) {
               <p style={{ fontSize: '12px', margin: '3px 0 0 0' }}>Your account has been credited.</p>
             </div>
           </div>
+          <button type="button" className="btn btn-ghost" onClick={handleBuyAnother} style={{ marginTop: '10px' }}>
+            Buy another pack
+          </button>
+          </>
         )}
       </div>
     </div>

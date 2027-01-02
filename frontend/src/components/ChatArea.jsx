@@ -517,7 +517,7 @@ export default function ChatArea({
     const controller = new AbortController();
     const fetchMessages = async () => {
       try {
-        const res = await apiFetch(`/api/characters/${characterId}/messages`, {
+        const res = await apiFetch(`/api/characters/${characterId}/messages?order=newest`, {
           signal: controller.signal,
         });
         if (res.ok) {
@@ -782,12 +782,13 @@ export default function ChatArea({
     if (inputRef.current) inputRef.current.style.height = 'auto';
 
     let url = '/api/chat';
-    let payload = { character_id: characterId, message: text };
+    let payload = { character_id: characterId, message: text, stream_format: 'json' };
 
     if (pendingImage) {
       const formData = new FormData();
       formData.append('message', text || "What's in this image?");
       formData.append('character_id', String(characterId));
+      formData.append('stream_format', 'json');
       formData.append('file', pendingImage);
       setPendingImage(null);
       url = '/api/chat/image';
@@ -1230,7 +1231,7 @@ export default function ChatArea({
         {stageMode && (
           <div className="stage-top-bar">
             <div className="stage-identity-pill">
-              <span className="stage-char-name">{character?.name || 'AI Companion'}</span>
+              <h1 className="stage-char-name">{character?.name || 'AI Companion'}</h1>
               <span className="stage-emotion-pill">
                 {activeEmotion}
                 {avatarAction?.name ? ` · ${avatarAction.name}` : ''}

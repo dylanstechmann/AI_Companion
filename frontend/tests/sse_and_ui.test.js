@@ -245,6 +245,13 @@ test('ChatArea.jsx has no UTF-8 BOM and no dangerouslySetInnerHTML', () => {
   assert.equal(chatArea.includes('dangerouslySetInnerHTML'), false, 'ChatArea.jsx must not use dangerouslySetInnerHTML');
 });
 
+test('ChatArea explicitly opts into JSON text framing for chat and image chat', () => {
+  const chatArea = readFileSync(join(root, 'src/components/ChatArea.jsx'), 'utf8');
+  assert.match(chatArea, /message: text, stream_format: 'json'/);
+  assert.match(chatArea, /formData\.append\('stream_format', 'json'\)/);
+  assert.match(chatArea, /messages\?order=newest/);
+});
+
 test('index.html allows pinch-zoom accessibility', () => {
   const html = readFileSync(join(root, 'index.html'), 'utf8');
   assert.equal(html.includes('user-scalable=no'), false);

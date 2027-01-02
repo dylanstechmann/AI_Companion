@@ -148,6 +148,7 @@ export function parseChatEmotionEvent(parsed) {
 
 /**
  * Parse a newline-delimited string or string array of quick-action starter prompts.
+ * Count/length limits are checked by validateStarterPromptsInput before submit.
  */
 export function parseStarterPromptsInput(raw) {
   const lines = Array.isArray(raw)
@@ -159,15 +160,42 @@ export function parseStarterPromptsInput(raw) {
   const seen = new Set();
   for (const item of lines) {
     if (typeof item !== 'string') continue;
-    const text = item.trim().slice(0, MAX_STARTER_PROMPT_LEN);
+    const text = item.trim();
     if (!text) continue;
     const key = text.toLowerCase();
     if (seen.has(key)) continue;
     seen.add(key);
     cleaned.push(text);
-    if (cleaned.length >= MAX_STARTER_PROMPTS) break;
   }
   return cleaned;
+}
+
+/**
+ * Normalize starter prompts and surface the same limits enforced by the API.
+ */
+export function validateStarterPromptsInput(raw) {
+  const rawLines = Array.isArray(raw) ? raw : typeof raw === 'string' ? raw.split(/\r?\n/) : [];
+  if (rawLines.length > 50) {
+    return { prompts: [], error: 'Starter prompts must contain at most 50 input lines.' };
+  }
+  const parsed = parseStarterPromptsInput(rawLines);
+  const prompts = [];
+  const seen = new Set();
+  for (const prompt of parsed) {
+    const text = prompt.replace(/\s+/gu, ' ').trim();
+    const key = text.toLowerCase();
+    if (!text || seen.has(key)) continue;
+    seen.add(key);
+    prompts.push(text);
+  }
+  if (prompts.length > MAX_STARTER_PROMPTS) {
+    return { prompts, error: `Use at most ${MAX_STARTER_PROMPTS} starter prompts.` };
+  }
+  const tooLong = prompts.find((prompt) => [...prompt].length > MAX_STARTER_PROMPT_LEN);
+  if (tooLong) {
+    return { prompts, error: `Each starter prompt must be ${MAX_STARTER_PROMPT_LEN} characters or fewer (one is ${[...tooLong].length}).` };
+  }
+  return { prompts, error: '' };
 }
 
 export function formatStarterPromptsInput(prompts) {
@@ -175,14 +203,70 @@ export function formatStarterPromptsInput(prompts) {
 }
 
 /**
- * Return custom starter prompts if set, built-in defaults for companion mode, or [].
+ * Return custom starter prompts if set (bounded defensively to API limits),
+ * built-in defaults for companion mode, or [].
  */
 export function getEffectiveStarterPrompts(character) {
   if (!character || typeof character !== 'object') return [];
-  const custom = parseStarterPromptsInput(character.starter_prompts);
+  const raw = parseStarterPromptsInput(character.starter_prompts);
+  const custom = [];
+  const seen = new Set();
+  for (const item of raw) {
+    const normalized = item.replace(/\s+/gu, ' ').trim();
+    if (!normalized) continue;
+    const bounded = [...normalized].slice(0, MAX_STARTER_PROMPT_LEN).join('').trim();
+    if (!bounded) continue;
+    const key = bounded.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    custom.push(bounded);
+    if (custom.length >= MAX_STARTER_PROMPTS) break;
+  }
   if (custom.length > 0) return custom;
   if (character.companion_mode) return [...DEFAULT_COMPANION_STARTERS];
   return [];
+}
+
+/**
+ * Join only rendered/truthy element IDs for aria-describedby, returning undefined when none exist.
+ */
+export function composeDescribedBy(...ids) {
+  const valid = ids
+    .filter((id) => typeof id === 'string' && id.trim().length > 0)
+    .map((id) => id.trim());
+  return valid.length > 0 ? valid.join(' ') : undefined;
+}
+
+/**
+ * Build a minimal partial CharacterUpdate payload for avatar generation so
+ * unrelated unsaved form edits are neither silently committed nor reverted.
+ */
+export function buildAvatarAppearanceUpdatePayload(appearanceDescription) {
+  const trimmed = typeof appearanceDescription === 'string' ? appearanceDescription.trim() : '';
+  if (!trimmed) return null;
+  return { appearance_description: trimmed };
+}
+
+/**
+ * Derive display label and eligibility for immediate avatar generation in CreateCharacterModal.
+ */
+export function getAvatarBalanceState({
+  userBalance = null,
+  balanceError = false,
+  isRetryingBalance = false,
+  costCredits = 4.4,
+} = {}) {
+  const hasBalance = typeof userBalance === 'number' && Number.isFinite(userBalance);
+  const hasEnoughBalance = !balanceError && hasBalance && userBalance >= costCredits;
+  const insufficient = !balanceError && hasBalance && !hasEnoughBalance;
+  const label = isRetryingBalance
+    ? 'Retrying…'
+    : balanceError
+      ? 'Unavailable'
+      : !hasBalance
+        ? 'Loading…'
+        : `${userBalance} Credits`;
+  return { hasEnoughBalance, insufficient, label };
 }
 
 /**
@@ -203,11 +287,10 @@ export function resolveCharacterVoice(character, ttsSettings = {}, browserVoices
     const match =
       browserVoices.find((v) => v?.voiceURI === override) ||
       browserVoices.find((v) => typeof v?.voiceURI === 'string' && v.voiceURI.toLowerCase() === lower) ||
-      browserVoices.find((v) => typeof v?.name === 'string' && v.name.toLowerCase() === lower) ||
-      browserVoices.find((v) => typeof v?.name === 'string' && v.name.toLowerCase().includes(lower));
+      browserVoices.find((v) => typeof v?.name === 'string' && v.name.toLowerCase() === lower);
     if (match?.voiceURI) {
       voiceURI = match.voiceURI;
-      useBrowser = match.voiceURI === override;
+      useBrowser = true;
     }
   }
 

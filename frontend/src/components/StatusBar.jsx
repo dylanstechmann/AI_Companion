@@ -10,6 +10,7 @@ export default function StatusBar({
   onToggleSidebar,
   onOpenSettings,
   onOpenAgents,
+  agentsRunning = false,
   onOpenResearch,
   onOpenSkills,
   onOpenBrowser,
@@ -149,12 +150,13 @@ export default function StatusBar({
         {onOpenAgents && (
           <button
             type="button"
-            className="btn-icon-sm btn-ghost"
+            className={`btn-icon-sm btn-ghost${agentsRunning ? ' status-bar-btn-active' : ''}`}
             onClick={onOpenAgents}
-            aria-label="Agents"
-            title="Agent Orchestrator"
+            aria-label={agentsRunning ? 'Agents (running)' : 'Agents'}
+            title={agentsRunning ? 'Agent Orchestrator (running in background)' : 'Agent Orchestrator'}
           >
-            <Bot size={18} />
+            <Bot size={18} aria-hidden="true" />
+            {agentsRunning && <span className="status-bar-activity-dot" aria-hidden="true" />}
           </button>
         )}
 

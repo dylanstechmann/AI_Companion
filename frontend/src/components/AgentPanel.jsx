@@ -8,13 +8,14 @@ import { X, Play, Square, CheckCircle, AlertCircle, Loader, Clock, Download } fr
  * AgentPanel — Multi-agent orchestration UI.
  * Shows the orchestrator's plan as a visual task list with live progress.
  */
-export default function AgentPanel({ isOpen, onClose }) {
+export default function AgentPanel({ isOpen, onClose, onRunningChange }) {
   const [query, setQuery] = useState('');
   const [tasks, setTasks] = useState([]);
   const [taskOutputs, setTaskOutputs] = useState({});
   const [finalResult, setFinalResult] = useState('');
   const [pdfs, setPdfs] = useState([]);
   const [error, setError] = useState(null);
+  const [statusNotice, setStatusNotice] = useState(null);
   const panelRef = useRef(null);
   const startBtnRef = useRef(null);
   const cancelBtnRef = useRef(null);
@@ -27,10 +28,15 @@ export default function AgentPanel({ isOpen, onClose }) {
     const wasRunning = prevRunningRef.current;
     prevRunningRef.current = isRunning;
     isRunningRef.current = isRunning;
+    onRunningChange?.(isRunning);
     if (wasRunning !== isRunning && (!document.activeElement || document.activeElement === document.body)) {
       (isRunning ? cancelBtnRef : startBtnRef).current?.focus();
     }
-  }, [isRunning]);
+  }, [isRunning, onRunningChange]);
+
+  useEffect(() => () => {
+    onRunningChange?.(false);
+  }, [onRunningChange]);
 
   useDialogFocus(panelRef, isOpen, onClose);
 
@@ -49,12 +55,14 @@ export default function AgentPanel({ isOpen, onClose }) {
     closeStream();
     if (hadActive) {
       markUnfinishedFailed('Cancelled');
+      setStatusNotice('Orchestration cancelled.');
     }
   }, [closeStream, markUnfinishedFailed]);
 
   const runOrchestration = useCallback(() => {
     if (!query.trim() || isRunning) return;
     setError(null);
+    setStatusNotice(null);
     clearError();
     setTasks([]);
     setTaskOutputs({});
@@ -202,6 +210,12 @@ export default function AgentPanel({ isOpen, onClose }) {
           <div className="browser-loading" role="status" aria-live="polite">
             <Loader size={16} className="spin" />
             <span>Planning tasks…</span>
+          </div>
+        )}
+
+        {statusNotice && !isRunning && (
+          <div className="settings-notice" role="status" aria-live="polite">
+            {statusNotice}
           </div>
         )}
 

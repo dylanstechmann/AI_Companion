@@ -1,5 +1,6 @@
 import { ChevronDown, ChevronUp } from 'lucide-react';
 import { CLOUD_VOICES } from '../utils/voiceSettings.js';
+import { composeDescribedBy, validateStarterPromptsInput } from '../utils/companion.js';
 
 /**
  * Shared collapsible persona fields (Voice Override, Model Override, Opening Greeting,
@@ -23,6 +24,9 @@ export default function CharacterPersonaFields({
 }) {
   const fieldsId = `${idPrefix}-persona-fields`;
   const datalistId = `${idPrefix}-voice-options`;
+  const starterPromptsHelpId = `${idPrefix}-starter-prompts-help`;
+  const starterPromptsErrorId = `${idPrefix}-starter-prompts-error`;
+  const starterPromptValidation = validateStarterPromptsInput(starterPromptsText);
 
   return (
     <div className="settings-persona-section">
@@ -122,10 +126,20 @@ export default function CharacterPersonaFields({
             value={starterPromptsText}
             onChange={(e) => onStarterPromptsChange(e.target.value)}
             disabled={disabled}
+            aria-invalid={Boolean(starterPromptValidation.error)}
+            aria-describedby={composeDescribedBy(
+              starterPromptsHelpId,
+              starterPromptValidation.error && starterPromptsErrorId
+            )}
           />
-          <p className="settings-hint">
+          <p id={starterPromptsHelpId} className="settings-hint">
             Shown as one-click chips in chat (up to 6 lines, 120 characters each).
           </p>
+          {starterPromptValidation.error && (
+            <p id={starterPromptsErrorId} role="alert" style={{ fontSize: '11px', color: 'var(--danger-text)' }}>
+              {starterPromptValidation.error}
+            </p>
+          )}
         </div>
       </div>
     </div>

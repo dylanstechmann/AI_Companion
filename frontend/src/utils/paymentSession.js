@@ -58,6 +58,18 @@ export function classifyInvoiceStatus(status) {
   return 'pending';
 }
 
+/**
+ * Ensure the selected pack ID still exists in the loaded pack list, falling
+ * back to the first available pack when server packs omit the prior selection.
+ */
+export function resolveSelectedPack(packs, currentPackId) {
+  if (!Array.isArray(packs) || packs.length === 0) return null;
+  const matched = packs.find((pack) => pack && pack.id === currentPackId);
+  if (matched) return matched.id;
+  const first = packs.find((pack) => pack && typeof pack.id === 'string' && pack.id);
+  return first ? first.id : null;
+}
+
 function resolveStorage(storage) {
   if (storage !== undefined) return storage;
   try {

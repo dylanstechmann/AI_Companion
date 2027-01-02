@@ -14,6 +14,7 @@ import {
   parseStarterPromptsInput,
   pointsToNextLevel,
   resolveCharacterVoice,
+  validateStarterPromptsInput,
 } from '../src/utils/companion.js';
 
 test('getAffectionTier maps boundary scores to the five companion tiers', () => {
@@ -111,11 +112,11 @@ test('parseChatEmotionEvent validates allowed emotions and optional actions', ()
 
 test('starter prompt parsing, formatting, and effective defaults behave predictably', () => {
   const parsed = parseStarterPromptsInput('  Hello! \n\nHello!\nTwo\nThree\nFour\nFive\nSix\nSeven  ');
-  assert.deepEqual(parsed, ['Hello!', 'Two', 'Three', 'Four', 'Five', 'Six']);
-  assert.equal(formatStarterPromptsInput(parsed), 'Hello!\nTwo\nThree\nFour\nFive\nSix');
+  assert.deepEqual(parsed, ['Hello!', 'Two', 'Three', 'Four', 'Five', 'Six', 'Seven']);
+  assert.equal(formatStarterPromptsInput(parsed), 'Hello!\nTwo\nThree\nFour\nFive\nSix\nSeven');
 
   const longLine = 'a'.repeat(180);
-  assert.equal(parseStarterPromptsInput(longLine)[0].length, 120);
+  assert.equal(parseStarterPromptsInput(longLine)[0].length, 180);
 
   assert.deepEqual(getEffectiveStarterPrompts({ companion_mode: false, starter_prompts: [] }), []);
   assert.deepEqual(
@@ -126,6 +127,42 @@ test('starter prompt parsing, formatting, and effective defaults behave predicta
     getEffectiveStarterPrompts({ companion_mode: true, starter_prompts: ['Custom 1', 'Custom 2'] }),
     ['Custom 1', 'Custom 2'],
   );
+
+  // Defensive bounds protect chat chips even if stored/external data exceeds API limits.
+  const oversized = getEffectiveStarterPrompts({
+    companion_mode: false,
+    starter_prompts: [
+      '  One   spaced  ',
+      'Two',
+      'Three',
+      'Four',
+      'Five',
+      'Six',
+      'Seven',
+    ],
+  });
+  assert.deepEqual(oversized, ['One spaced', 'Two', 'Three', 'Four', 'Five', 'Six']);
+
+  const emojiLong = '😀'.repeat(130);
+  const boundedEmoji = getEffectiveStarterPrompts({
+    companion_mode: false,
+    starter_prompts: [emojiLong, `${emojiLong} extra`],
+  });
+  assert.equal(boundedEmoji.length, 1);
+  assert.equal([...boundedEmoji[0]].length, 120);
+  assert.equal(boundedEmoji[0], '😀'.repeat(120));
+});
+
+test('starter prompt validation reports API limits without silently truncating', () => {
+  assert.deepEqual(validateStarterPromptsInput(' Hello! \nHello!\nTwo'), {
+    prompts: ['Hello!', 'Two'],
+    error: '',
+  });
+  assert.match(validateStarterPromptsInput(['1', '2', '3', '4', '5', '6', '7']).error, /at most 6/);
+  assert.match(validateStarterPromptsInput('a'.repeat(180)).error, /120 characters/);
+  assert.match(validateStarterPromptsInput(Array.from({ length: 51 }, () => '').join('\n')).error, /50 input lines/);
+  assert.deepEqual(validateStarterPromptsInput(`a${' '.repeat(130)}b`), { prompts: ['a b'], error: '' });
+  assert.equal(validateStarterPromptsInput('😀'.repeat(61)).error, '');
 });
 
 test('resolveCharacterVoice prefers character voice_id and falls back safely for browser voices', () => {
@@ -148,11 +185,16 @@ test('resolveCharacterVoice prefers character voice_id and falls back safely for
     useBrowser: false,
   });
 
-  // Browser voice matched by name or voiceURI (case-insensitive)
+  // Any installed browser voice match stays in the browser, including by name or case-insensitive URI.
   assert.deepEqual(resolveCharacterVoice({ voice_id: 'samantha' }, ttsSettings, voices), {
     voice: 'samantha',
     voiceURI: 'com.apple.voice.Samantha',
-    useBrowser: false,
+    useBrowser: true,
+  });
+  assert.deepEqual(resolveCharacterVoice({ voice_id: 'COM.APPLE.VOICE.SAMANTHA' }, ttsSettings, voices), {
+    voice: 'COM.APPLE.VOICE.SAMANTHA',
+    voiceURI: 'com.apple.voice.Samantha',
+    useBrowser: true,
   });
 
   // A cloud provider would reject an installed browser voice, so that one skips the cloud.

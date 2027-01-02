@@ -36,6 +36,7 @@ export default function App() {
   const [avatarNotice, setAvatarNotice] = useState(null);
   const [showSettings, setShowSettings] = useState(false);
   const [showAgents, setShowAgents] = useState(false);
+  const [agentsRunning, setAgentsRunning] = useState(false);
   const [showResearch, setShowResearch] = useState(false);
   const [showSkills, setShowSkills] = useState(false);
   const [showBrowser, setShowBrowser] = useState(false);
@@ -78,6 +79,7 @@ export default function App() {
     setAvatarNotice(null);
     setShowSettings(false);
     setShowAgents(false);
+    setAgentsRunning(false);
     setShowResearch(false);
     setShowSkills(false);
     setShowBrowser(false);
@@ -124,6 +126,7 @@ export default function App() {
     setSidebarOpen(false);
     setShowSettings(false);
     setShowAgents(false);
+    setAgentsRunning(false);
     setShowResearch(false);
     setShowSkills(false);
     setShowBrowser(false);
@@ -258,6 +261,7 @@ export default function App() {
             onToggleSidebar={() => setSidebarOpen((prev) => !prev)}
             onOpenSettings={openSettings}
             onOpenAgents={() => { closeAllPanels(); setShowAgents(true); }}
+            agentsRunning={agentsRunning && !showAgents}
             onOpenResearch={() => { closeAllPanels(); setShowResearch(true); }}
             onOpenSkills={() => { closeAllPanels(); setShowSkills(true); }}
             onOpenBrowser={() => { closeAllPanels(); setShowBrowser(true); }}
@@ -318,7 +322,12 @@ export default function App() {
       {showSettings && (
         <SettingsPanel character={selectedCharacter} health={health} onClose={closeSettings} onUpdateCharacter={handleUpdateCharacter} />
       )}
-      <AgentPanel isOpen={showAgents} onClose={closeAgents} />
+      <AgentPanel
+        key={user?.id}
+        isOpen={showAgents}
+        onClose={closeAgents}
+        onRunningChange={setAgentsRunning}
+      />
       {showResearch && <ResearchPanel onClose={closeResearch} />}
       {showSkills && <SkillsPanel isOpen={showSkills} onClose={closeSkills} />}
       {showBrowser && <BrowserView isOpen={showBrowser} onClose={closeBrowser} />}

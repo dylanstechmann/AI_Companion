@@ -7,6 +7,7 @@ import { fileURLToPath } from 'node:url';
 const root = fileURLToPath(new URL('..', import.meta.url));
 const appSource = readFileSync(join(root, 'src/App.jsx'), 'utf8');
 const agentPanelSource = readFileSync(join(root, 'src/components/AgentPanel.jsx'), 'utf8');
+const statusBarSource = readFileSync(join(root, 'src/components/StatusBar.jsx'), 'utf8');
 
 // Return the text inside a balanced (...) group whose opening paren is at start.
 function readParenBlock(source, start) {
@@ -71,10 +72,13 @@ function findCallBlocks(source, pattern) {
   return blocks;
 }
 
-test('App keeps AgentPanel mounted so closing/switching panels only hides it', () => {
+test('App keeps AgentPanel mounted per user and reflects active background runs in StatusBar', () => {
   const tags = appSource.match(/<AgentPanel\b[\s\S]*?\/>/g) || [];
   assert.equal(tags.length, 1, 'App.jsx should render exactly one AgentPanel');
+  assert.match(tags[0], /key=\{\s*user\?\.id\s*\}/, 'AgentPanel must be keyed by user?.id');
   assert.match(tags[0], /isOpen=\{\s*showAgents\s*\}/, 'AgentPanel must receive isOpen={showAgents}');
+  assert.match(tags[0], /onRunningChange=\{\s*setAgentsRunning\s*\}/, 'AgentPanel must report running state to App');
+  assert.match(appSource, /agentsRunning=\{agentsRunning && !showAgents\}/, 'StatusBar must receive background running state');
 
   // Guard against reintroducing `{showAgents && <AgentPanel ... />}`, which would
   // unmount the panel, discard local run state, and abort its SSE stream.
@@ -108,13 +112,21 @@ test('AgentPanel does not cancel or close its stream from an isOpen effect', () 
   );
 });
 
-test('AgentPanel explicit Cancel still aborts the stream and marks unfinished tasks failed', () => {
+test('AgentPanel explicit Cancel still aborts the stream, marks unfinished tasks failed, and announces cancellation', () => {
   const cancelBlocks = findCallBlocks(agentPanelSource, 'const\\s+cancelOrchestration\\s*=\\s*useCallback\\s*\\(');
   assert.equal(cancelBlocks.length, 1, 'cancelOrchestration should remain the explicit cancel handler');
   assert.match(cancelBlocks[0], /\bcloseStream\s*\(\s*\)/, 'Cancel must call closeStream()');
   assert.match(cancelBlocks[0], /markUnfinishedFailed\(\s*['"]Cancelled['"]\s*\)/, 'Cancel must mark unfinished tasks failed');
+  assert.match(cancelBlocks[0], /setStatusNotice\(\s*['"]Orchestration cancelled\.['"]\s*\)/, 'Cancel must surface visible/SR feedback even during planning');
+  assert.match(agentPanelSource, /statusNotice && !isRunning[\s\S]*?role="status" aria-live="polite"/);
   assert.match(agentPanelSource, /onClick=\{\s*cancelOrchestration\s*\}/, 'Cancel button must still call cancelOrchestration');
   assert.match(agentPanelSource, /if\s*\(\s*!\s*isOpen\s*\)\s*return\s+null/, 'Closed panel should hide by returning null');
+});
+
+test('StatusBar displays a subtle background-running indicator and accessible label on Agents', () => {
+  assert.match(statusBarSource, /agentsRunning = false/);
+  assert.match(statusBarSource, /aria-label=\{agentsRunning \? 'Agents \(running\)' : 'Agents'\}/);
+  assert.match(statusBarSource, /status-bar-activity-dot/);
 });
 
 test('AgentPanel PDF copy no longer claims closing the panel loses files', () => {

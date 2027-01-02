@@ -12,6 +12,7 @@ import {
   extractInvoiceId,
   isTerminalInvoiceHttpStatus,
   readPendingPayment,
+  resolveSelectedPack,
   writePendingPayment,
 } from '../src/utils/paymentSession.js';
 
@@ -358,6 +359,32 @@ test('PaymentModal restores, persists, and clears the pending payment', () => {
   assert.match(paymentModalSource, /startPolling\(record\.invoiceId, 0\)/);
   assert.equal(/clearPendingPayment\(/.test(paymentModalSource), false);
   assert.ok(frontendRoot);
+});
+
+test('resolveSelectedPack preserves valid selection and falls back safely when packs change', () => {
+  const packs = [{ id: 'plus' }, { id: 'pro' }];
+  assert.equal(resolveSelectedPack(packs, 'pro'), 'pro');
+  assert.equal(resolveSelectedPack(packs, 'starter'), 'plus');
+  assert.equal(resolveSelectedPack([], 'starter'), null);
+  assert.equal(resolveSelectedPack(null, 'starter'), null);
+});
+
+test('PaymentModal replaces the purchase action with Done after success and focuses a pack card on Buy another pack', () => {
+  assert.match(paymentModalSource, /onClick=\{status === 'paid' \? onClose : handlePurchase\}/);
+  assert.match(paymentModalSource, /status === 'paid' \? \(\s*'Done'/);
+  assert.match(paymentModalSource, /Buy another pack/);
+  assert.match(paymentModalSource, /if \(status === 'paid'\) successRef\.current\?\.focus\(\)/);
+  assert.match(paymentModalSource, /ref=\{successRef\}/);
+  assert.match(paymentModalSource, /tabIndex=\{-1\}/);
+  assert.match(paymentModalSource, /focusTimerRef\.current = setTimeout\(/);
+  assert.match(paymentModalSource, /clearTimeout\(focusTimerRef\.current\)/);
+  assert.match(paymentModalSource, /packButtonRefs\.current\[selectedPack\]/);
+  assert.doesNotMatch(paymentModalSource, /purchaseButtonRef/);
+
+  const purchaseIdx = paymentModalSource.indexOf('const handlePurchase = async () =>');
+  const guardIdx = paymentModalSource.indexOf('if (!pack)', purchaseIdx);
+  const pendingIdx = paymentModalSource.indexOf("setStatus('pending')", purchaseIdx);
+  assert.ok(purchaseIdx > -1 && guardIdx > purchaseIdx && pendingIdx > guardIdx, 'missing pack must bail before setStatus("pending")');
 });
 
 test('PaymentModal unmount cleanup keeps the persisted record', () => {

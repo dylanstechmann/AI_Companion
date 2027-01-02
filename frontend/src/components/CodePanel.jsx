@@ -1,4 +1,9 @@
 import useSSE from '../hooks/useSSE.js';
+import {
+  classifyCodeStreamEvent,
+  getCodeExecutionAnnouncement,
+  getCodeLanguageLabel,
+} from '../utils/codePanel.js';
 import { useState, useRef, useCallback, useEffect } from 'react';
 import { Play, Square, Copy, Check, ChevronDown, ChevronUp, Terminal } from 'lucide-react';
 
@@ -13,14 +18,27 @@ export default function CodePanel({ language = 'python', code, autoRun = false }
   const [isExpanded, setIsExpanded] = useState(true);
   const [exitCode, setExitCode] = useState(null);
   const [executionTime, setExecutionTime] = useState(null);
+  const [executionOutcome, setExecutionOutcome] = useState(null);
   const [copied, setCopied] = useState(false);
 
   const bodyRef = useRef(null);
+  const runBtnRef = useRef(null);
+  const stopBtnRef = useRef(null);
+  const prevRunningRef = useRef(false);
   const copyTimerRef = useRef(null);
   const pendingLinesRef = useRef([]);
   const flushRafRef = useRef(null);
 
   const { startStream, isStreaming: isRunning, close: closeStream } = useSSE();
+
+  // Preserve keyboard focus when the active Run/Stop button swaps out.
+  useEffect(() => {
+    const wasRunning = prevRunningRef.current;
+    prevRunningRef.current = isRunning;
+    if (wasRunning !== isRunning && (!document.activeElement || document.activeElement === document.body)) {
+      (isRunning ? stopBtnRef : runBtnRef).current?.focus();
+    }
+  }, [isRunning]);
 
   // Scroll body container without per-line smooth-scroll layout thrashing
   useEffect(() => {
@@ -67,33 +85,30 @@ export default function CodePanel({ language = 'python', code, autoRun = false }
     setOutput([]);
     setExitCode(null);
     setExecutionTime(null);
+    setExecutionOutcome(null);
     setIsExpanded(true);
 
     startStream(
       '/api/code/execute/stream',
       { language, code },
       (event) => {
-        if (event.type === 'output') {
-          enqueueLine({
-            text: event.text,
-            stream: event.stream || 'stdout',
-          });
-        } else if (event.type === 'status') {
+        const classified = classifyCodeStreamEvent(event);
+        if (classified.kind === 'output') {
+          enqueueLine(classified.line);
+        } else if (classified.kind === 'status') {
           flushLines();
-          setExitCode(event.exit_code ?? null);
-          setExecutionTime(event.execution_time ?? null);
-          if (event.error) {
-            enqueueLine({
-              text: `Error: ${event.error}`,
-              stream: 'stderr',
-            });
+          setExitCode(classified.exitCode);
+          setExecutionTime(classified.executionTime);
+          if (classified.isError) {
+            setExecutionOutcome('error');
+          }
+          if (classified.errorLine) {
+            enqueueLine(classified.errorLine);
             flushLines();
           }
-        } else if (event.error) {
-          enqueueLine({
-            text: `Error: ${event.error}`,
-            stream: 'stderr',
-          });
+        } else if (classified.kind === 'error') {
+          setExecutionOutcome('error');
+          enqueueLine(classified.errorLine);
           flushLines();
         }
       },
@@ -104,6 +119,7 @@ export default function CodePanel({ language = 'python', code, autoRun = false }
         mode: 'json',
         errorFallback: 'Execution failed',
         onError: (msg) => {
+          setExecutionOutcome('error');
           enqueueLine({
             text: `Error: ${msg}`,
             stream: 'stderr',
@@ -115,6 +131,7 @@ export default function CodePanel({ language = 'python', code, autoRun = false }
   }, [language, code, startStream, enqueueLine, flushLines]);
 
   const stopCode = useCallback(() => {
+    setExecutionOutcome('stopped');
     closeStream();
     flushLines();
   }, [closeStream, flushLines]);
@@ -141,11 +158,19 @@ export default function CodePanel({ language = 'python', code, autoRun = false }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
-  const langLabel = language === 'python' ? 'Python' : 'JavaScript';
+  const langLabel = getCodeLanguageLabel(language);
   const langColor = language === 'python' ? 'var(--text-accent)' : 'var(--accent-tertiary)';
+  const executionAnnouncement = getCodeExecutionAnnouncement({
+    language,
+    executionOutcome,
+    isRunning,
+    exitCode,
+    executionTime,
+  });
 
   return (
     <div className="code-panel">
+      <div className="sr-only" role="status" aria-live="polite">{executionAnnouncement}</div>
       <div className="code-panel-header">
         <div className="code-panel-title">
           <Terminal size={14} style={{ color: langColor }} aria-hidden="true" />
@@ -166,11 +191,11 @@ export default function CodePanel({ language = 'python', code, autoRun = false }
             </button>
           )}
           {!isRunning ? (
-            <button type="button" className="code-panel-btn code-panel-run" onClick={runCode} title="Run code" aria-label="Run code">
+            <button ref={runBtnRef} type="button" className="code-panel-btn code-panel-run" onClick={runCode} title="Run code" aria-label="Run code">
               <Play size={14} />
             </button>
           ) : (
-            <button type="button" className="code-panel-btn code-panel-stop" onClick={stopCode} title="Stop" aria-label="Stop code">
+            <button ref={stopBtnRef} type="button" className="code-panel-btn code-panel-stop" onClick={stopCode} title="Stop" aria-label="Stop code">
               <Square size={14} />
             </button>
           )}
@@ -187,7 +212,7 @@ export default function CodePanel({ language = 'python', code, autoRun = false }
       </div>
 
       {isExpanded && (
-        <div ref={bodyRef} className="code-panel-body scrollbar-custom">
+        <div ref={bodyRef} className="code-panel-body scrollbar-custom" role="region" aria-label={`${langLabel} code output`} tabIndex={0}>
           {output.length === 0 && !isRunning && (
             <div className="code-panel-empty">
               {exitCode !== null
@@ -205,7 +230,7 @@ export default function CodePanel({ language = 'python', code, autoRun = false }
           ))}
           {isRunning && (
             <div className="code-panel-line code-panel-cursor">
-              <span className="cursor-blink">▊</span>
+              <span className="cursor-blink" aria-hidden="true">▊</span>
             </div>
           )}
         </div>

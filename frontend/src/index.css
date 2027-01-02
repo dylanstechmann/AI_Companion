@@ -446,6 +446,25 @@ select {
   opacity: 0.75;
 }
 
+.status-bar-btn-active {
+  position: relative;
+  color: var(--text-accent);
+}
+
+.status-bar-activity-dot {
+  position: absolute;
+  top: 5px;
+  right: 5px;
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--accent-tertiary);
+  box-shadow: 0 0 6px var(--accent-glow-strong);
+  border: 1.5px solid var(--bg-secondary);
+  animation: pulse-opacity 1.6s ease-in-out infinite;
+  pointer-events: none;
+}
+
 /* ============================================
    ANIMATIONS
    ============================================ */

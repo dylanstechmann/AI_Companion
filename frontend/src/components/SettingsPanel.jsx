@@ -1,7 +1,9 @@
 import { apiFetch, readErrorDetail } from '../api.js';
 import {
+  buildAvatarAppearanceUpdatePayload,
   formatStarterPromptsInput,
   normalizeRelationship,
+  validateStarterPromptsInput,
 } from '../utils/companion.js';
 import {
   CLOUD_VOICES,
@@ -265,6 +267,11 @@ export default function SettingsPanel({ character, health, onClose, onUpdateChar
     if (!cleanPrompt) {
       throw new Error('System prompt is required.');
     }
+    const starterPromptValidation = validateStarterPromptsInput(promptsRaw);
+    if (starterPromptValidation.error) {
+      setShowPersonaOptions(true);
+      throw new Error(starterPromptValidation.error);
+    }
     const res = await apiFetch(`/api/characters/${data.id}`, {
       method: 'PUT',
       headers: { 'Content-Type': 'application/json' },
@@ -279,7 +286,7 @@ export default function SettingsPanel({ character, health, onClose, onUpdateChar
         voice_id: (data.voice_id || '').trim(),
         model_override: (data.model_override || '').trim(),
         greeting: (data.greeting || '').trim(),
-        starter_prompts: promptsRaw.split('\n'),
+        starter_prompts: starterPromptValidation.prompts,
       }),
     });
     if (!res.ok) {
@@ -331,7 +338,8 @@ export default function SettingsPanel({ character, health, onClose, onUpdateChar
   };
 
   const handleGenerateAvatar = async () => {
-    if (!charData?.appearance_description?.trim()) {
+    const appearancePayload = buildAvatarAppearanceUpdatePayload(charData?.appearance_description);
+    if (!charData?.id || !appearancePayload) {
       setPanelError('Please specify what the character looks like first.');
       return;
     }
@@ -339,9 +347,26 @@ export default function SettingsPanel({ character, health, onClose, onUpdateChar
     setPanelNotice(null);
     setIsGeneratingAvatar(true);
     try {
-      // Save appearance_description first so backend generates from latest text
-      const saved = await saveCharacterToServer(charData);
-      setCharData((prev) => (prev ? { ...prev, ...saved } : saved));
+      // Save only appearance_description first so backend generates from latest text
+      // without silently committing or reverting unrelated unsaved character edits.
+      const saveRes = await apiFetch(`/api/characters/${charData.id}`, {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(appearancePayload),
+      });
+      if (!saveRes.ok) {
+        throw new Error(await readErrorDetail(saveRes, 'Failed to save appearance description'));
+      }
+      const saved = await saveRes.json();
+      setCharData((prev) =>
+        prev
+          ? {
+              ...prev,
+              appearance_description: saved.appearance_description,
+              avatar_url: saved.avatar_url,
+            }
+          : saved
+      );
       onUpdateCharacter?.(saved);
       const response = await apiFetch(`/api/characters/${saved.id}/generate-avatar`, {
         method: 'POST',
