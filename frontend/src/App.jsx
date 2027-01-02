@@ -1,5 +1,6 @@
 import { apiFetch, getSession, setSession, subscribeSession, readErrorDetail } from './api.js';
 import { useState, useEffect, useCallback, useRef } from 'react';
+import useHealthStatus from './hooks/useHealthStatus.js';
 import { loadStageMode, saveStageMode } from './utils/stage.js';
 import { clearPendingPayment } from './utils/paymentSession.js';
 import { X } from 'lucide-react';
@@ -35,6 +36,7 @@ export default function App() {
   const [charactersError, setCharactersError] = useState(null);
   const [avatarNotice, setAvatarNotice] = useState(null);
   const [showSettings, setShowSettings] = useState(false);
+  const [settingsInitialSection, setSettingsInitialSection] = useState(null);
   const [showAgents, setShowAgents] = useState(false);
   const [agentsRunning, setAgentsRunning] = useState(false);
   const [showResearch, setShowResearch] = useState(false);
@@ -45,11 +47,17 @@ export default function App() {
   const [sidebarOpen, setSidebarOpen] = useState(openCharacters);
   // Stage Mode hides the sidebar, so the Characters shortcut starts in the normal view.
   const [stageMode, setStageMode] = useState(() => !openCharacters && loadStageMode());
-  const [health, setHealth] = useState(null);
   const [isLoadingCharacters, setIsLoadingCharacters] = useState(true);
 
   const [session, setAuthState] = useState(getSession);
   const user = session?.user || null;
+
+  const {
+    health,
+    healthSnapshot,
+    isRefreshing: isRefreshingHealth,
+    refreshHealth,
+  } = useHealthStatus({ enabled: Boolean(user) });
 
   // Clean one-shot PWA shortcut query parameters from URL without reloading
   useEffect(() => {
@@ -78,6 +86,7 @@ export default function App() {
     setCharactersError(null);
     setAvatarNotice(null);
     setShowSettings(false);
+    setSettingsInitialSection(null);
     setShowAgents(false);
     setAgentsRunning(false);
     setShowResearch(false);
@@ -125,8 +134,8 @@ export default function App() {
   const closeAllPanels = useCallback(() => {
     setSidebarOpen(false);
     setShowSettings(false);
+    setSettingsInitialSection(null);
     setShowAgents(false);
-    setAgentsRunning(false);
     setShowResearch(false);
     setShowSkills(false);
     setShowBrowser(false);
@@ -136,6 +145,13 @@ export default function App() {
 
   const openSettings = useCallback(() => {
     closeAllPanels();
+    setSettingsInitialSection(null);
+    setShowSettings(true);
+  }, [closeAllPanels]);
+
+  const openSystemHealth = useCallback(() => {
+    closeAllPanels();
+    setSettingsInitialSection('health');
     setShowSettings(true);
   }, [closeAllPanels]);
 
@@ -146,7 +162,10 @@ export default function App() {
   }, []);
 
   const closeSidebar = useCallback(() => setSidebarOpen(false), []);
-  const closeSettings = useCallback(() => setShowSettings(false), []);
+  const closeSettings = useCallback(() => {
+    setShowSettings(false);
+    setSettingsInitialSection(null);
+  }, []);
   const closeAgents = useCallback(() => setShowAgents(false), []);
   const closeResearch = useCallback(() => setShowResearch(false), []);
   const closeSkills = useCallback(() => setShowSkills(false), []);
@@ -256,10 +275,11 @@ export default function App() {
           <StatusBar
             character={selectedCharacter}
             health={health}
-            onHealthUpdate={setHealth}
+            healthSnapshot={healthSnapshot}
             sidebarOpen={sidebarOpen}
             onToggleSidebar={() => setSidebarOpen((prev) => !prev)}
             onOpenSettings={openSettings}
+            onOpenSystemHealth={openSystemHealth}
             onOpenAgents={() => { closeAllPanels(); setShowAgents(true); }}
             agentsRunning={agentsRunning && !showAgents}
             onOpenResearch={() => { closeAllPanels(); setShowResearch(true); }}
@@ -320,7 +340,16 @@ export default function App() {
       </div>
 
       {showSettings && (
-        <SettingsPanel character={selectedCharacter} health={health} onClose={closeSettings} onUpdateCharacter={handleUpdateCharacter} />
+        <SettingsPanel
+          character={selectedCharacter}
+          health={health}
+          healthSnapshot={healthSnapshot}
+          isRefreshingHealth={isRefreshingHealth}
+          onRefreshHealth={refreshHealth}
+          initialSection={settingsInitialSection}
+          onClose={closeSettings}
+          onUpdateCharacter={handleUpdateCharacter}
+        />
       )}
       <AgentPanel
         key={user?.id}

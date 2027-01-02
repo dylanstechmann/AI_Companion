@@ -1,14 +1,18 @@
-import { apiFetch } from '../api.js';
 import { useEffect, useRef, useState } from 'react';
 import { Menu, Settings, Cpu, Bot, FileSearch, Puzzle, Globe, Bitcoin } from 'lucide-react';
+import {
+  INITIAL_HEALTH_SNAPSHOT,
+  getStatusTransitionAnnouncement,
+} from '../utils/healthStatus.js';
 
 export default function StatusBar({
   character,
   health,
-  onHealthUpdate,
+  healthSnapshot = INITIAL_HEALTH_SNAPSHOT,
   sidebarOpen = false,
   onToggleSidebar,
   onOpenSettings,
+  onOpenSystemHealth,
   onOpenAgents,
   agentsRunning = false,
   onOpenResearch,
@@ -18,82 +22,22 @@ export default function StatusBar({
   user,
   onLogout,
 }) {
-  const [isOnline, setIsOnline] = useState(null);
-  const prevOnlineRef = useRef(null);
+  const [statusAnnouncement, setStatusAnnouncement] = useState('');
+  const prevSnapshotRef = useRef(healthSnapshot);
 
-  // Visibility-aware health polling with abort on unmount
   useEffect(() => {
-    let mounted = true;
-    let activeController = null;
+    const announcement = getStatusTransitionAnnouncement(prevSnapshotRef.current, healthSnapshot);
+    prevSnapshotRef.current = healthSnapshot;
+    if (announcement) {
+      setStatusAnnouncement(announcement);
+    }
+  }, [healthSnapshot]);
 
-    const checkHealth = async () => {
-      if (!mounted || document.hidden) return;
-      if (activeController) activeController.abort();
-      const controller = new AbortController();
-      activeController = controller;
-
-      try {
-        const res = await apiFetch('/api/health', { signal: controller.signal });
-        if (!mounted || controller.signal.aborted) return;
-        const requestId = res.headers?.get?.('x-request-id') || '';
-        if (res.ok) {
-          const data = await res.json();
-          onHealthUpdate(data);
-          prevOnlineRef.current = true;
-          setIsOnline(true);
-        } else {
-          let detail = '';
-          try {
-            const payload = await res.json();
-            if (payload && typeof payload === 'object') {
-              detail = ` db=${payload.database_status || '?'} chroma=${payload.chromadb_status || '?'}`;
-            }
-          } catch {
-            // Non-JSON 5xx gateway error
-          }
-          if (prevOnlineRef.current !== false) {
-            console.warn(
-              `Health check degraded (HTTP ${res.status}${detail}${requestId ? ` request_id=${requestId}` : ''})`
-            );
-          }
-          prevOnlineRef.current = false;
-          setIsOnline(false);
-          onHealthUpdate(null);
-        }
-      } catch (err) {
-        if (err.name === 'AbortError' || !mounted) return;
-        if (prevOnlineRef.current !== false) {
-          console.warn(`Health check failed (network error): ${err.message || err}`);
-        }
-        prevOnlineRef.current = false;
-        setIsOnline(false);
-        onHealthUpdate(null);
-      } finally {
-        if (activeController === controller) activeController = null;
-      }
-    };
-
-    const handleVisibilityChange = () => {
-      if (!document.hidden) {
-        checkHealth();
-      }
-    };
-
-    checkHealth();
-    const interval = setInterval(() => {
-      if (!document.hidden) checkHealth();
-    }, 30000);
-    document.addEventListener('visibilitychange', handleVisibilityChange);
-
-    return () => {
-      mounted = false;
-      clearInterval(interval);
-      document.removeEventListener('visibilitychange', handleVisibilityChange);
-      if (activeController) activeController.abort();
-    };
-  }, [onHealthUpdate]);
-
-  const gpuStatus = health?.gpu_available ? 'GPU' : health ? 'CPU' : null;
+  const gpuAvailable =
+    healthSnapshot.gpuAvailable !== null ? healthSnapshot.gpuAvailable : health?.gpu_available;
+  const gpuStatus =
+    gpuAvailable === true ? 'GPU' : gpuAvailable === false ? 'CPU' : null;
+  const handleOpenHealth = onOpenSystemHealth || onOpenSettings;
 
   return (
     <div className="status-bar">
@@ -109,23 +53,27 @@ export default function StatusBar({
           <Menu size={20} />
         </button>
 
-        <div className="status-item" role="status" aria-live="polite">
+        <span className="sr-only" role="status" aria-live="polite">
+          {statusAnnouncement}
+        </span>
+
+        <button
+          type="button"
+          className={`status-item status-item-btn status-item-${healthSnapshot.severity}`}
+          onClick={handleOpenHealth}
+          aria-label={healthSnapshot.ariaLabel}
+          title={healthSnapshot.summary}
+        >
           <span
-            className={`status-dot ${
-              isOnline === true
-                ? 'status-dot-online'
-                : isOnline === false
-                  ? 'status-dot-offline'
-                  : 'status-dot-pending'
-            }`}
+            className={`status-dot status-dot-${healthSnapshot.severity}`}
             aria-hidden="true"
           />
-          {isOnline === null ? 'Checking…' : isOnline ? 'Connected' : 'Offline'}
-        </div>
+          <span>{healthSnapshot.statusLabel}</span>
+        </button>
 
         {gpuStatus && (
           <div className="status-item">
-            <Cpu size={14} />
+            <Cpu size={14} aria-hidden="true" />
             {gpuStatus}
           </div>
         )}

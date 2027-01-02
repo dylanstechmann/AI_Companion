@@ -80,6 +80,22 @@ test('App keeps AgentPanel mounted per user and reflects active background runs 
   assert.match(tags[0], /onRunningChange=\{\s*setAgentsRunning\s*\}/, 'AgentPanel must report running state to App');
   assert.match(appSource, /agentsRunning=\{agentsRunning && !showAgents\}/, 'StatusBar must receive background running state');
 
+  // Switching/closing panels must never clear agentsRunning while AgentPanel stays mounted.
+  const closeAllBlocks = findCallBlocks(appSource, 'const\\s+closeAllPanels\\s*=\\s*useCallback\\s*\\(');
+  assert.equal(closeAllBlocks.length, 1, 'App.jsx should define closeAllPanels');
+  assert.doesNotMatch(
+    closeAllBlocks[0],
+    /\bsetAgentsRunning\s*\(/,
+    'closeAllPanels must not clear agentsRunning when opening another panel'
+  );
+  const logoutBlocks = findCallBlocks(appSource, 'const\\s+handleLogout\\s*=\\s*useCallback\\s*\\(');
+  assert.equal(logoutBlocks.length, 1, 'App.jsx should define handleLogout');
+  assert.match(
+    logoutBlocks[0],
+    /\bsetAgentsRunning\(\s*false\s*\)/,
+    'handleLogout must still reset agentsRunning'
+  );
+
   // Guard against reintroducing `{showAgents && <AgentPanel ... />}`, which would
   // unmount the panel, discard local run state, and abort its SSE stream.
   assert.doesNotMatch(

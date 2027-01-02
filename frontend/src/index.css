@@ -422,6 +422,12 @@ select {
   border-color: rgba(248, 113, 113, 0.25);
 }
 
+.badge-muted {
+  background: rgba(148, 163, 184, 0.14);
+  color: var(--text-secondary);
+  border-color: rgba(148, 163, 184, 0.25);
+}
+
 /* ----- Status Dot ----- */
 .status-dot {
   width: 8px;
@@ -430,10 +436,22 @@ select {
   flex-shrink: 0;
 }
 
-.status-dot-online {
+.status-dot-online,
+.status-dot-healthy {
   background: var(--success);
   box-shadow: 0 0 8px var(--success-glow);
   animation: pulse-glow-green 2s ease-in-out infinite;
+}
+
+.status-dot-busy {
+  background: var(--warning);
+  box-shadow: 0 0 8px var(--warning-glow);
+  animation: pulse-opacity 1.6s ease-in-out infinite;
+}
+
+.status-dot-degraded {
+  background: var(--warning);
+  box-shadow: 0 0 8px var(--warning-glow);
 }
 
 .status-dot-offline {
@@ -441,7 +459,8 @@ select {
   box-shadow: 0 0 8px var(--danger-glow);
 }
 
-.status-dot-pending {
+.status-dot-pending,
+.status-dot-checking {
   background: var(--text-muted);
   opacity: 0.75;
 }
@@ -884,6 +903,30 @@ select {
   color: var(--text-muted);
   font-weight: 500;
   white-space: nowrap;
+}
+
+.status-item-btn {
+  min-height: 28px;
+  min-width: 0;
+  padding: 3px 8px;
+  border-radius: var(--radius-full);
+  border: 1px solid transparent;
+  transition: background var(--transition-fast), border-color var(--transition-fast), color var(--transition-fast);
+}
+
+.status-item-btn:hover {
+  background: var(--bg-glass-hover);
+  border-color: var(--border-glass);
+  color: var(--text-primary);
+}
+
+.status-item-busy,
+.status-item-degraded {
+  color: var(--warning);
+}
+
+.status-item-offline {
+  color: var(--danger-text);
 }
 
 .status-character-name {
@@ -1591,6 +1634,42 @@ select {
   padding: 2px 8px;
   border-radius: 9999px;
   font-weight: 600;
+}
+
+.settings-health-card {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px 12px;
+  border-radius: var(--radius-md);
+  background: var(--bg-glass);
+  border: 1px solid var(--border-glass);
+}
+
+.settings-health-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.settings-health-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 6px;
+  min-width: 0;
+}
+
+.settings-health-refresh-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 11px;
+  padding: 4px 10px;
+  min-height: 28px;
 }
 
 .settings-notice {
@@ -4782,6 +4861,8 @@ select {
 }
 
 @media (pointer: coarse) {
+  .status-item-btn,
+  .settings-health-refresh-btn,
   .companion-details-btn,
   .settings-companion-reset-btn,
   .starter-chip-btn,

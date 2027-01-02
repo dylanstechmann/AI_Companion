@@ -11,7 +11,12 @@ import {
   normalizeCloudVoice,
   saveVoiceSetting,
 } from '../utils/voiceSettings.js';
+import {
+  INITIAL_HEALTH_SNAPSHOT,
+  normalizeHealthSnapshot,
+} from '../utils/healthStatus.js';
 import useDialogFocus from '../hooks/useDialogFocus.js';
+import usePrefersReducedMotion from '../hooks/usePrefersReducedMotion.js';
 import AvatarImage from './AvatarImage.jsx';
 import CharacterPersonaFields from './CharacterPersonaFields.jsx';
 import { useState, useEffect, useCallback, useRef } from 'react';
@@ -39,7 +44,16 @@ function urlBase64ToUint8Array(base64String) {
   return outputArray;
 }
 
-export default function SettingsPanel({ character, health, onClose, onUpdateCharacter }) {
+export default function SettingsPanel({
+  character,
+  health,
+  healthSnapshot,
+  isRefreshingHealth = false,
+  onRefreshHealth,
+  initialSection = null,
+  onClose,
+  onUpdateCharacter,
+}) {
   const [sttMode, setSttMode] = useState('local');
   const [charData, setCharData] = useState(null);
   const [starterPromptsText, setStarterPromptsText] = useState('');
@@ -48,10 +62,20 @@ export default function SettingsPanel({ character, health, onClose, onUpdateChar
   const [isSaving, setIsSaving] = useState(false);
   const [confirmResetRel, setConfirmResetRel] = useState(false);
   const [isResettingRel, setIsResettingRel] = useState(false);
-  const [healthData, setHealthData] = useState(health);
   const [balance, setBalance] = useState(null);
   const [panelError, setPanelError] = useState(null);
   const [panelNotice, setPanelNotice] = useState(null);
+  const prefersReducedMotion = usePrefersReducedMotion();
+
+  const resolvedHealthSnapshot =
+    healthSnapshot ||
+    (health
+      ? normalizeHealthSnapshot({
+          ok: health.status !== 'error',
+          httpStatus: health.status === 'error' ? 503 : 200,
+          payload: health,
+        })
+      : INITIAL_HEALTH_SNAPSHOT);
 
   // TTS & voice settings (stored separately for cloud vs browser voices)
   const [ttsEnabled, setTtsEnabled] = useState(true);
@@ -73,9 +97,19 @@ export default function SettingsPanel({ character, health, onClose, onUpdateChar
   const [pushSubscribed, setPushSubscribed] = useState(false);
 
   const panelRef = useRef(null);
+  const systemHealthRef = useRef(null);
   useDialogFocus(panelRef, true, onClose, { disableEscape: isSaving || isGeneratingAvatar });
 
-  // Load config, health, balance, and VAPID public key
+  useEffect(() => {
+    if (initialSection === 'health' && systemHealthRef.current?.scrollIntoView) {
+      systemHealthRef.current.scrollIntoView({
+        block: 'start',
+        behavior: prefersReducedMotion ? 'auto' : 'smooth',
+      });
+    }
+  }, [initialSection, prefersReducedMotion]);
+
+  // Load config, balance, and VAPID public key (health is shared from App via useHealthStatus)
   useEffect(() => {
     const controller = new AbortController();
 
@@ -91,15 +125,6 @@ export default function SettingsPanel({ character, health, onClose, onUpdateChar
       })
       .catch((err) => {
         if (err.name !== 'AbortError') console.error('Failed to load config:', err);
-      });
-
-    apiFetch('/api/health', { signal: controller.signal })
-      .then((res) => (res.ok ? res.json() : null))
-      .then((data) => {
-        if (data && !controller.signal.aborted) setHealthData(data);
-      })
-      .catch((err) => {
-        if (err.name !== 'AbortError') console.error('Failed to load health:', err);
       });
 
     apiFetch('/api/payments/balance', { signal: controller.signal })
@@ -713,14 +738,54 @@ export default function SettingsPanel({ character, health, onClose, onUpdateChar
         {/* ── System Config ─────────────────────────────────────── */}
         <section className="settings-section">
           <h3 className="settings-section-title">
-            <Server size={14} /> System Configuration
+            <Server size={14} aria-hidden="true" /> System Configuration
           </h3>
+
+          <div ref={systemHealthRef} className="settings-health-card">
+            <div className="settings-health-header">
+              <span className="settings-field-label" style={{ margin: 0 }}>System Health</span>
+              {onRefreshHealth && (
+                <button
+                  type="button"
+                  className="btn btn-ghost settings-health-refresh-btn"
+                  aria-disabled={isRefreshingHealth}
+                  style={isRefreshingHealth ? { opacity: 0.6, cursor: 'not-allowed' } : undefined}
+                  onClick={() => {
+                    if (isRefreshingHealth) return;
+                    onRefreshHealth();
+                  }}
+                >
+                  {isRefreshingHealth ? (
+                    <Loader size={13} className="spin" aria-hidden="true" />
+                  ) : (
+                    <RotateCcw size={13} aria-hidden="true" />
+                  )}
+                  {isRefreshingHealth ? 'Refreshing…' : 'Refresh Status'}
+                </button>
+              )}
+            </div>
+            <div className="settings-health-row">
+              <span className="settings-label">Backend &amp; Database (SQLite)</span>
+              <span className={`settings-badge badge-${resolvedHealthSnapshot.backendBadge.tone}`}>
+                {resolvedHealthSnapshot.backendBadge.label}
+              </span>
+            </div>
+            <div className="settings-health-row">
+              <span className="settings-label">Semantic Memory (ChromaDB)</span>
+              <span className={`settings-badge badge-${resolvedHealthSnapshot.memoryBadge.tone}`}>
+                {resolvedHealthSnapshot.memoryBadge.label}
+              </span>
+            </div>
+            <p className="settings-hint" role="status" aria-live="polite" style={{ margin: 0 }}>
+              {resolvedHealthSnapshot.summary}
+            </p>
+          </div>
 
           <div className="settings-field">
             <span className="settings-field-label">
               STT Mode
-              <span className={`settings-badge ${healthData?.gpu_available ? 'badge-success' : 'badge-warning'}`}>
-                {healthData?.gpu_available ? 'GPU Available' : 'CPU Only'}
+              <span className={`settings-badge ${resolvedHealthSnapshot.gpuAvailable ? 'badge-success' : 'badge-warning'}`}>
+                {resolvedHealthSnapshot.gpuAvailable ? 'GPU Available' : 'CPU Only'}
               </span>
             </span>
             <div className="toggle-group">
