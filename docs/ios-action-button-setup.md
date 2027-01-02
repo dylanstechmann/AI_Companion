@@ -1,6 +1,6 @@
 # 📱 iOS Action Button Setup Guide
 
-> Launch your AI Companion with a single press of the Action Button on your iPhone 15 Pro / Pro Max.
+> Launch your AI Companion in voice-ready mode with a single press of the Action Button on your iPhone 15 Pro / Pro Max (or newer).
 
 ---
 
@@ -8,124 +8,71 @@
 
 | Requirement | Details |
 |---|---|
-| **Device** | iPhone 15 Pro or iPhone 15 Pro Max (or newer with Action Button) |
+| **Device** | iPhone 15 Pro / Pro Max or newer with Action Button |
 | **iOS Version** | iOS 17.0 or later |
-| **AI Companion Backend** | Running and accessible on your local network |
-| **Network** | iPhone and server on the same Wi-Fi network |
-| **Backend URL** | Know your server's IP or hostname (e.g., `192.168.1.100:3000`) |
+| **AI Companion** | Running behind HTTPS (e.g., `docker-compose.production.yml` + Caddy with your domain) |
+| **Signed-in Tab / PWA** | Authenticated session in the installed PWA (sessions are stored per tab/PWA context in `sessionStorage`) |
 
 > [!IMPORTANT]
-> The PWA must be served over **HTTPS** or from `localhost` for the microphone permissions to work. If you're accessing it over your LAN via IP, you may need to set up a self-signed certificate or use a tunneling service.
+> iOS Safari requires **HTTPS** (or `localhost`) for Service Workers and microphone access (`getUserMedia`). Use Caddy (`Caddyfile` + `docker-compose.production.yml`) or a trusted HTTPS reverse proxy/tunnel with your domain rather than plain HTTP over a LAN IP.
 
 ---
 
 ## Step 1 — Install the PWA
 
-The AI Companion frontend is a Progressive Web App (PWA). Installing it to your Home Screen gives it a native app-like experience with full-screen display and persistent sessions.
-
-1. Open **Safari** on your iPhone
-2. Navigate to your AI Companion frontend:
+1. Open **Safari** on your iPhone.
+2. Navigate to your HTTPS AI Companion URL:
    ```
-   https://your-host:3000
+   https://<your-domain>
    ```
-3. Tap the **Share** button (the square with an arrow pointing up)
-4. Scroll down and tap **"Add to Home Screen"**
-5. Give it a name (e.g., **"AI Companion"**) and tap **Add**
+3. Sign in to your account inside Safari or after installing.
+4. Tap the **Share** button (square with an upward arrow), then tap **Add to Home Screen**.
+5. Name it **AI Companion** and tap **Add**.
 
 > [!TIP]
-> You must use **Safari** — other browsers (Chrome, Firefox) do not support installing PWAs on iOS.
-
-The AI Companion icon will now appear on your Home Screen.
+> You must use **Safari** to install a Home Screen PWA on iOS. Note that auth tokens live in `sessionStorage`, so signing out or closing the OS-killed PWA process may require signing in again depending on iOS lifecycle state.
 
 ---
 
 ## Step 2 — Create an Apple Shortcut
 
-Apple Shortcuts lets you create an automation that opens the PWA with the `autoRecord=true` query parameter, which tells the app to immediately start listening when launched.
+The PWA manifest and `App.jsx` support the `/?mode=voice` launch shortcut, which opens the app and moves focus directly to the microphone button (recording starts only after you activate the button, preventing unintended background capture).
 
-1. Open the **Shortcuts** app
-2. Tap the **+** button in the top-right corner to create a new shortcut
-3. Tap **"Add Action"**
-4. Search for **"Open URLs"** and select it
-5. In the URL field, enter:
+1. Open the **Shortcuts** app on your iPhone.
+2. Tap **+** to create a new shortcut.
+3. Add the **Open URLs** action.
+4. Enter:
    ```
-   https://your-host:3000?autoRecord=true
+   https://<your-domain>/?mode=voice
    ```
-6. Tap the shortcut name at the top and rename it to something recognizable:
-   ```
-   AI Companion — Voice
-   ```
-7. *(Optional)* Tap the icon to choose a custom glyph and color (e.g., a microphone icon in purple)
-8. Tap **Done** to save
-
-> [!NOTE]
-> Replace `your-host` with your actual server IP or hostname. If you're using a custom port or path, adjust accordingly.
+   *(You can also create a second shortcut for `https://<your-domain>/?tab=characters` to jump straight to the character/avatar drawer.)*
+5. Rename the shortcut to **AI Companion — Voice** and tap **Done**.
 
 ---
 
 ## Step 3 — Assign to the Action Button
 
-1. Open **Settings** on your iPhone
-2. Tap **"Action Button"** (or search for it)
-3. Swipe through the options until you reach **"Shortcut"**
-4. Tap **"Choose a Shortcut"**
-5. Select your **"AI Companion — Voice"** shortcut from the list
+1. Open **Settings** -> **Action Button**.
+2. Swipe to **Shortcut**, tap **Choose a Shortcut**, and select **AI Companion — Voice**.
 
 ---
 
 ## Step 4 — Test It
 
-1. **Lock your phone**, then wake it up
-2. **Press and hold** the Action Button on the left side of your iPhone
-3. The AI Companion PWA should launch in full-screen mode
-4. The app should **immediately begin recording** audio (you'll see the recording indicator)
-5. Speak your message, and the companion should transcribe and respond
-
-> [!TIP]
-> For the best experience, ensure you've granted microphone permissions to the PWA on first launch. If prompted, tap **"Allow"** to enable the microphone.
+1. Press and hold the Action Button.
+2. The AI Companion PWA opens (prompting for sign-in if the tab session has expired or was cleared) and focuses the microphone button.
+3. Tap the microphone button to unmute and begin hands-free Voice Activity Detection (VAD).
 
 ---
 
 ## Troubleshooting
 
-### PWA doesn't open when pressing the Action Button
-- **Verify the shortcut**: Open the Shortcuts app and run the shortcut manually. If it doesn't work there, the issue is with the shortcut configuration.
-- **Check the URL**: Make sure the URL in the shortcut exactly matches your server address.
-- **Re-assign the Action Button**: Go to Settings → Action Button and re-select the shortcut.
+### Microphone permission fails or is unavailable
+- **HTTPS required**: Confirm the URL uses `https://` with a valid certificate (e.g., Caddy Let's Encrypt TLS). Plain `http://` LAN IPs are blocked by iOS for microphone access.
+- **Safari permissions**: Check **Settings -> Safari -> Microphone** and confirm access is allowed for your domain.
 
-### Microphone doesn't activate automatically
-- **Check permissions**: Go to Settings → Safari → Microphone and ensure your site is allowed.
-- **HTTPS required**: iOS requires a secure context (HTTPS) for microphone access. If you're using HTTP over LAN, the browser will block mic access.
-- **PWA vs. Safari**: Make sure you're launching the installed PWA from the Home Screen, not the Safari bookmark.
+### Shortcut opens Safari instead of focusing voice cleanly
+- Ensure the installed PWA is on your Home Screen and the URL matches the exact `https://<your-domain>/?mode=voice` origin.
 
-### "Cannot connect to server" error
-- **Same network**: Ensure your iPhone and the server are on the same Wi-Fi network.
-- **Firewall**: Check that port `3000` (frontend) and `8000` (backend) are open on the server's firewall.
-- **Server running**: Verify the Docker containers are up:
-  ```bash
-  docker compose ps
-  ```
-
-### Recording works but no transcription
-- **Backend health**: Check the backend logs for STT errors:
-  ```bash
-  docker compose logs backend
-  ```
-- **GPU availability**: Ensure the NVIDIA Container Toolkit is installed and the GPU is accessible inside the container.
-- **Whisper model**: The `large-v3` model requires ~6 GB of VRAM. If your GPU doesn't have enough memory, switch to `medium` or `small` in your `.env` file.
-
-### Action Button does something else
-- **iOS version**: Action Button customization requires iOS 17+. Update your iPhone if needed.
-- **Conflicting assignment**: Only one action can be assigned to the Action Button at a time. Reassign it in Settings → Action Button.
-
----
-
-## Quick Reference
-
-| Action | How |
-|---|---|
-| Open PWA manually | Tap the AI Companion icon on your Home Screen |
-| Open PWA via Action Button | Press and hold the Action Button |
-| Open with auto-record | Action Button (with shortcut configured above) |
-| Change Action Button assignment | Settings → Action Button |
-| Edit shortcut URL | Shortcuts app → tap your shortcut → edit URL |
+### Recording works but transcription fails
+- Check backend logs (`docker compose -f docker-compose.production.yml logs backend`, or `docker compose logs backend` in development) and confirm you have credits remaining (`0` starting balance on newly registered accounts; see [README.md](../README.md)) and that your configured `STT_MODE` (`local` GPU Whisper or `cloud` with `STT_API_KEY`) is healthy via `/api/health`.

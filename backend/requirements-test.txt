@@ -1,8 +1,9 @@
 # Lightweight auth/route regression dependencies; no model or GPU packages.
-fastapi
-httpx
-pydantic-settings
-python-multipart
-aiosqlite
-python-jose[cryptography]
-bcrypt
+fastapi==0.141.1
+httpx==0.28.1
+pydantic==2.13.5
+pydantic-settings==2.15.0
+python-multipart==0.0.32
+aiosqlite==0.22.1
+python-jose[cryptography]==3.5.0
+bcrypt==5.0.0

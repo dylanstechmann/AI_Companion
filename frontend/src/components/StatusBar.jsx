@@ -1,70 +1,79 @@
-import { apiFetch } from '../api.js';
-import { useEffect, useState, useCallback } from 'react';
-import { Menu, Settings, Cpu, Bot, Puzzle, Globe, Bitcoin } from 'lucide-react';
+import { useEffect, useRef, useState } from 'react';
+import { Menu, Settings, Cpu, Bot, FileSearch, Puzzle, Globe, Bitcoin } from 'lucide-react';
+import {
+  INITIAL_HEALTH_SNAPSHOT,
+  getStatusTransitionAnnouncement,
+} from '../utils/healthStatus.js';
 
 export default function StatusBar({
   character,
   health,
-  onHealthUpdate,
+  healthSnapshot = INITIAL_HEALTH_SNAPSHOT,
+  sidebarOpen = false,
   onToggleSidebar,
   onOpenSettings,
+  onOpenSystemHealth,
   onOpenAgents,
+  agentsRunning = false,
+  onOpenResearch,
   onOpenSkills,
   onOpenBrowser,
   onOpenPayments,
   user,
   onLogout,
 }) {
-  const [isOnline, setIsOnline] = useState(true);
+  const [statusAnnouncement, setStatusAnnouncement] = useState('');
+  const prevSnapshotRef = useRef(healthSnapshot);
 
-  // Poll health endpoint
   useEffect(() => {
-    const checkHealth = async () => {
-      try {
-        const res = await apiFetch('/api/health');
-        if (res.ok) {
-          const data = await res.json();
-          onHealthUpdate(data);
-          setIsOnline(true);
-        } else {
-          setIsOnline(false);
-        }
-      } catch {
-        setIsOnline(false);
-        onHealthUpdate(null);
-      }
-    };
+    const announcement = getStatusTransitionAnnouncement(prevSnapshotRef.current, healthSnapshot);
+    prevSnapshotRef.current = healthSnapshot;
+    if (announcement) {
+      setStatusAnnouncement(announcement);
+    }
+  }, [healthSnapshot]);
 
-    checkHealth();
-    const interval = setInterval(checkHealth, 30000);
-    return () => clearInterval(interval);
-  }, [onHealthUpdate]);
-
-  const gpuStatus = health?.gpu_available ? 'GPU' : health ? 'CPU' : null;
+  const gpuAvailable =
+    healthSnapshot.gpuAvailable !== null ? healthSnapshot.gpuAvailable : health?.gpu_available;
+  const gpuStatus =
+    gpuAvailable === true ? 'GPU' : gpuAvailable === false ? 'CPU' : null;
+  const handleOpenHealth = onOpenSystemHealth || onOpenSettings;
 
   return (
     <div className="status-bar">
       <div className="status-bar-left">
         <button
+          type="button"
           className="hamburger-btn"
           onClick={onToggleSidebar}
           aria-label="Toggle sidebar"
+          aria-expanded={sidebarOpen}
+          aria-controls="app-sidebar"
         >
           <Menu size={20} />
         </button>
 
-        <div className="status-item">
+        <span className="sr-only" role="status" aria-live="polite">
+          {statusAnnouncement}
+        </span>
+
+        <button
+          type="button"
+          className={`status-item status-item-btn status-item-${healthSnapshot.severity}`}
+          onClick={handleOpenHealth}
+          aria-label={healthSnapshot.ariaLabel}
+          title={healthSnapshot.summary}
+        >
           <span
-            className={`status-dot ${
-              isOnline ? 'status-dot-online' : 'status-dot-offline'
-            }`}
+            className={`status-dot status-dot-${healthSnapshot.severity}`}
+            aria-hidden="true"
           />
-          {isOnline ? 'Connected' : 'Offline'}
-        </div>
+          <span>{healthSnapshot.statusLabel}</span>
+        </button>
 
         {gpuStatus && (
           <div className="status-item">
-            <Cpu size={14} />
+            <Cpu size={14} aria-hidden="true" />
             {gpuStatus}
           </div>
         )}
@@ -75,25 +84,45 @@ export default function StatusBar({
           <span className="status-character-name">{character.name}</span>
         )}
 
-        {user && <button className="btn-icon-sm btn-ghost" onClick={onLogout} title="Sign out">
-          Sign out
-        </button>}
-
-        {/* Phase 3: Agent Orchestrator */}
-        {onOpenAgents && (
+        {user && (
           <button
-            className="btn-icon-sm btn-ghost"
-            onClick={onOpenAgents}
-            aria-label="Agents"
-            title="Agent Orchestrator"
+            type="button"
+            className="status-signout-btn"
+            onClick={onLogout}
+            title="Sign out"
           >
-            <Bot size={18} />
+            Sign out
           </button>
         )}
 
-        {/* Phase 3: Skills */}
+        {onOpenAgents && (
+          <button
+            type="button"
+            className={`btn-icon-sm btn-ghost${agentsRunning ? ' status-bar-btn-active' : ''}`}
+            onClick={onOpenAgents}
+            aria-label={agentsRunning ? 'Agents (running)' : 'Agents'}
+            title={agentsRunning ? 'Agent Orchestrator (running in background)' : 'Agent Orchestrator'}
+          >
+            <Bot size={18} aria-hidden="true" />
+            {agentsRunning && <span className="status-bar-activity-dot" aria-hidden="true" />}
+          </button>
+        )}
+
+        {onOpenResearch && (
+          <button
+            type="button"
+            className="btn-icon-sm btn-ghost"
+            onClick={onOpenResearch}
+            aria-label="Research"
+            title="Deep Research"
+          >
+            <FileSearch size={18} />
+          </button>
+        )}
+
         {onOpenSkills && (
           <button
+            type="button"
             className="btn-icon-sm btn-ghost"
             onClick={onOpenSkills}
             aria-label="Skills"
@@ -103,9 +132,9 @@ export default function StatusBar({
           </button>
         )}
 
-        {/* Phase 3: Browser */}
         {onOpenBrowser && (
           <button
+            type="button"
             className="btn-icon-sm btn-ghost"
             onClick={onOpenBrowser}
             aria-label="Browser"
@@ -115,22 +144,24 @@ export default function StatusBar({
           </button>
         )}
 
-        {/* Phase 4: Payments */}
         {onOpenPayments && (
           <button
+            type="button"
             className="btn-icon-sm btn-ghost"
             onClick={onOpenPayments}
             aria-label="Payments"
-            title="Subscription & Payments"
+            title="Credits & Payments"
           >
             <Bitcoin size={18} />
           </button>
         )}
 
         <button
+          type="button"
           className="btn-icon-sm btn-ghost"
           onClick={onOpenSettings}
           aria-label="Settings"
+          title="Settings"
         >
           <Settings size={18} />
         </button>

@@ -1,108 +1,83 @@
-import { useState, useEffect, useRef, useCallback } from 'react';
+import { useRef, useCallback, useEffect, useState } from 'react';
+import {
+  playAudioBufferWithGuard,
+  resumeAudioContextWithTimeout,
+  runBrowserUtterance,
+} from '../utils/audioPlayback.js';
 
 /**
- * useBackgroundAudio — Manages TTS audio playback with Web Audio API
- * and navigator.mediaSession for lock-screen controls.
- *
- * Supports two TTS modes:
- *   - "browser": uses window.speechSynthesis (free, offline, robotic)
- *   - "cloud":   fetches audio from /api/tts and plays via Web Audio API
- *
- * Usage:
- *   const { playAudio, stopAudio, isPlaying, speakText, stopSpeaking, isSpeaking, getAvailableVoices } = useBackgroundAudio(characterName);
+ * useBackgroundAudio — Manages Web Audio + browser SpeechSynthesis with:
+ * - Bounded AudioContext.resume() timeout and playback duration watchdog
+ * - AbortSignal cancellation for streamed Cloud & Browser TTS queues
+ * - Utterance retention + SpeechSynthesis stall watchdog
+ * - MediaSession API controls for lock-screen pause/stop coordination
+ * - Real-time Web Audio AnalyserNode for avatar lip-sync
  */
-export default function useBackgroundAudio(characterName = 'AI Companion') {
+export default function useBackgroundAudio(
+  characterName = 'AI Companion',
+  { onExternalStop = null, onAudioError = null } = {},
+) {
   const [isPlaying, setIsPlaying] = useState(false);
-  const [isSpeaking, setIsSpeaking] = useState(false); // browser TTS active
+  const [isSpeaking, setIsSpeaking] = useState(false);
+  const [playbackId, setPlaybackId] = useState(0);
   const audioContextRef = useRef(null);
-  const currentSourceRef = useRef(null);
-  const silentIntervalRef = useRef(null);
   const audioElementRef = useRef(null);
-  const voicesRef = useRef([]);
-  // AnalyserNode for the currently-playing cloud-TTS clip. Exposed so the
-  // avatar can lip-sync to the REAL audio amplitude instead of a simulation.
+  const silentIntervalRef = useRef(null);
   const analyserRef = useRef(null);
+  const currentSourceRef = useRef(null);
+  const activeBufferCancelRef = useRef(null);
+  const activeSpeechCancelsRef = useRef(new Set());
+  const activeUtterancesRef = useRef(new Set());
+  const voicesRef = useRef([]);
+  const mountedRef = useRef(true);
+  const playbackGenRef = useRef(0);
+  const onExternalStopRef = useRef(onExternalStop);
+  const onAudioErrorRef = useRef(onAudioError);
 
-  // Initialize AudioContext lazily (requires user gesture)
-  const getAudioContext = useCallback(() => {
-    if (!audioContextRef.current) {
-      audioContextRef.current = new (window.AudioContext || window.webkitAudioContext)();
-    }
-    if (audioContextRef.current.state === 'suspended') {
-      audioContextRef.current.resume();
-    }
-    return audioContextRef.current;
-  }, []);
-
-  // Set up media session metadata
   useEffect(() => {
-    if ('mediaSession' in navigator) {
-      navigator.mediaSession.metadata = new MediaMetadata({
-        title: 'AI Companion',
-        artist: characterName,
-        album: 'AI Companion',
-      });
+    onExternalStopRef.current = onExternalStop;
+  }, [onExternalStop]);
 
-      navigator.mediaSession.setActionHandler('play', () => {
-        setIsPlaying(true);
-      });
-
-      navigator.mediaSession.setActionHandler('pause', () => {
-        stopAudio();
-      });
-
-      navigator.mediaSession.setActionHandler('stop', () => {
-        stopAudio();
-      });
-    }
-  }, [characterName]);
-
-  // ── Voice loading for browser TTS ──────────────────────────────────
   useEffect(() => {
-    if (!('speechSynthesis' in window)) return;
+    onAudioErrorRef.current = onAudioError;
+  }, [onAudioError]);
 
-    const loadVoices = () => {
-      voicesRef.current = window.speechSynthesis.getVoices();
-    };
-
-    loadVoices();
-    window.speechSynthesis.onvoiceschanged = loadVoices;
-
-    return () => {
-      window.speechSynthesis.cancel();
-    };
+  const getRunningAudioContext = useCallback(async () => {
+    if (!audioContextRef.current || audioContextRef.current.state === 'closed') {
+      const AudioCtx = window.AudioContext || window.webkitAudioContext;
+      if (!AudioCtx) return null;
+      audioContextRef.current = new AudioCtx();
+    }
+    const running = await resumeAudioContextWithTimeout(audioContextRef.current);
+    return running ? audioContextRef.current : null;
   }, []);
 
   // Play silent audio to keep the app alive in background (iOS/Android)
   const startSilentKeepAlive = useCallback(() => {
     if (silentIntervalRef.current) return;
 
-    // Create a silent audio element for background keep-alive
     if (!audioElementRef.current) {
       const audio = new Audio();
-      // Tiny silent WAV (base64)
       audio.src = 'data:audio/wav;base64,UklGRiQAAABXQVZFZm10IBAAAAABAAEARKwAAIhYAQACABAAZGF0YQAAAAA=';
       audio.loop = true;
       audio.volume = 0.01;
       audioElementRef.current = audio;
     }
 
-    audioElementRef.current.play().catch(() => {
-      // Autoplay blocked — will activate on next user interaction
-    });
+    audioElementRef.current.play().catch(() => {});
 
     silentIntervalRef.current = setInterval(() => {
       const ctx = audioContextRef.current;
       if (ctx && ctx.state === 'running') {
         const oscillator = ctx.createOscillator();
         const gain = ctx.createGain();
-        gain.gain.value = 0; // Silent
+        gain.gain.value = 0;
         oscillator.connect(gain);
         gain.connect(ctx.destination);
         oscillator.start();
         oscillator.stop(ctx.currentTime + 0.001);
       }
-    }, 25000); // Every 25 seconds
+    }, 25000);
   }, []);
 
   const stopSilentKeepAlive = useCallback(() => {
@@ -115,22 +90,136 @@ export default function useBackgroundAudio(characterName = 'AI Companion') {
     }
   }, []);
 
+  /** Stop browser TTS playback. */
+  const stopSpeaking = useCallback(() => {
+    playbackGenRef.current += 1;
+    const cancels = Array.from(activeSpeechCancelsRef.current);
+    activeSpeechCancelsRef.current.clear();
+    if (cancels.length > 0) {
+      for (const cancel of cancels) cancel();
+    } else if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
+      window.speechSynthesis.cancel();
+    }
+    activeUtterancesRef.current.clear();
+    if (mountedRef.current) setIsSpeaking(false);
+    stopSilentKeepAlive();
+  }, [stopSilentKeepAlive]);
+
+  /** Stop all cloud audio playback. */
+  const stopAudio = useCallback(() => {
+    playbackGenRef.current += 1;
+    if (activeBufferCancelRef.current) {
+      const cancel = activeBufferCancelRef.current;
+      activeBufferCancelRef.current = null;
+      cancel();
+    } else if (currentSourceRef.current) {
+      const prev = currentSourceRef.current;
+      currentSourceRef.current = null;
+      prev.onended = null;
+      try {
+        prev.stop();
+      } catch {
+        // Already stopped
+      }
+    }
+    currentSourceRef.current = null;
+    analyserRef.current = null;
+    if (mountedRef.current) setIsPlaying(false);
+    stopSilentKeepAlive();
+
+    if (typeof navigator !== 'undefined' && 'mediaSession' in navigator) {
+      navigator.mediaSession.playbackState = 'paused';
+    }
+  }, [stopSilentKeepAlive]);
+
+  // Set up media session metadata and handlers
+  useEffect(() => {
+    if (typeof navigator === 'undefined' || !('mediaSession' in navigator)) return undefined;
+    try {
+      navigator.mediaSession.metadata = new MediaMetadata({
+        title: 'AI Companion',
+        artist: characterName,
+        album: 'AI Companion',
+      });
+      navigator.mediaSession.setActionHandler('play', () => {
+        if (currentSourceRef.current && mountedRef.current) setIsPlaying(true);
+      });
+      navigator.mediaSession.setActionHandler('pause', () => {
+        onExternalStopRef.current?.();
+        stopAudio();
+        stopSpeaking();
+      });
+      navigator.mediaSession.setActionHandler('stop', () => {
+        onExternalStopRef.current?.();
+        stopAudio();
+        stopSpeaking();
+      });
+    } catch {
+      // MediaSession not fully supported
+    }
+    return () => {
+      try {
+        navigator.mediaSession.setActionHandler('play', null);
+        navigator.mediaSession.setActionHandler('pause', null);
+        navigator.mediaSession.setActionHandler('stop', null);
+      } catch {
+        // Ignore cleanup errors
+      }
+    };
+  }, [characterName, stopAudio, stopSpeaking]);
+
+  // Voice loading for browser TTS (addEventListener avoids overwriting sibling hooks)
+  useEffect(() => {
+    if (typeof window === 'undefined' || !('speechSynthesis' in window)) return undefined;
+
+    const loadVoices = () => {
+      voicesRef.current = window.speechSynthesis.getVoices();
+    };
+
+    loadVoices();
+    window.speechSynthesis.addEventListener?.('voiceschanged', loadVoices);
+
+    return () => {
+      window.speechSynthesis.removeEventListener?.('voiceschanged', loadVoices);
+      window.speechSynthesis.cancel();
+    };
+  }, []);
+
   /**
    * Play audio from an ArrayBuffer or Blob (cloud TTS response).
+   * Returns true if playback started/completed cleanly, false if audio output was blocked.
    */
-  const playAudio = useCallback(async (audioData) => {
+  const playAudioInternal = useCallback(async (audioData, { waitForEnd = false, signal = null } = {}) => {
+    const gen = ++playbackGenRef.current;
     try {
-      const ctx = getAudioContext();
+      const speechCancels = Array.from(activeSpeechCancelsRef.current);
+      activeSpeechCancelsRef.current.clear();
+      if (speechCancels.length > 0) {
+        for (const cancelSpeech of speechCancels) cancelSpeech();
+      } else if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
+        window.speechSynthesis.cancel();
+      }
+      activeUtterancesRef.current.clear();
+      if (mountedRef.current) setIsSpeaking(false);
 
-      // Stop any currently playing audio (including browser TTS)
-      stopSpeaking();
+      if (activeBufferCancelRef.current) {
+        const cancelBuf = activeBufferCancelRef.current;
+        activeBufferCancelRef.current = null;
+        cancelBuf();
+      }
+      currentSourceRef.current = null;
+      analyserRef.current = null;
+      if (mountedRef.current) setIsPlaying(false);
+      stopSilentKeepAlive();
 
-      if (currentSourceRef.current) {
-        try {
-          currentSourceRef.current.stop();
-        } catch {
-          // Already stopped
-        }
+      if (signal?.aborted) return false;
+
+      const ctx = await getRunningAudioContext();
+      if (!mountedRef.current || playbackGenRef.current !== gen || signal?.aborted) return false;
+      if (!ctx) {
+        console.warn('Web Audio playback skipped: AudioContext could not resume (user gesture required).');
+        onAudioErrorRef.current?.('Browser blocked audio playback. Tap Listen to play.');
+        return false;
       }
 
       let arrayBuffer;
@@ -138,187 +227,205 @@ export default function useBackgroundAudio(characterName = 'AI Companion') {
         arrayBuffer = await audioData.arrayBuffer();
       } else if (audioData instanceof ArrayBuffer) {
         arrayBuffer = audioData;
-      } else if (typeof audioData === 'string') {
-        // URL — fetch the audio
-        const response = await fetch(audioData);
-        arrayBuffer = await response.arrayBuffer();
       } else {
         throw new Error('Unsupported audio data format');
       }
 
+      if (!mountedRef.current || playbackGenRef.current !== gen || signal?.aborted) return false;
+
       const audioBuffer = await ctx.decodeAudioData(arrayBuffer);
+      if (!mountedRef.current || playbackGenRef.current !== gen || signal?.aborted) return false;
+
       const source = ctx.createBufferSource();
       source.buffer = audioBuffer;
 
-      // Route through an AnalyserNode so consumers can read real-time amplitude
-      // for accurate lip-sync: source -> analyser -> speakers.
       const analyser = ctx.createAnalyser();
       analyser.fftSize = 1024;
       analyser.smoothingTimeConstant = 0.6;
       source.connect(analyser);
       analyser.connect(ctx.destination);
       analyserRef.current = analyser;
-
-      source.onended = () => {
-        setIsPlaying(false);
-        currentSourceRef.current = null;
-        analyserRef.current = null;
-        if ('mediaSession' in navigator) {
-          navigator.mediaSession.playbackState = 'paused';
-        }
-      };
-
       currentSourceRef.current = source;
-      source.start(0);
-      setIsPlaying(true);
+
+      const playback = playAudioBufferWithGuard({
+        source,
+        durationSeconds: audioBuffer.duration,
+        signal,
+        waitForEnd,
+        onTimeout: () => {
+          console.warn('Web Audio playback watchdog fired before onended.');
+        },
+        onSettled: () => {
+          if (currentSourceRef.current !== source || playbackGenRef.current !== gen) return;
+          currentSourceRef.current = null;
+          activeBufferCancelRef.current = null;
+          analyserRef.current = null;
+          if (mountedRef.current) setIsPlaying(false);
+          stopSilentKeepAlive();
+          if (typeof navigator !== 'undefined' && 'mediaSession' in navigator) {
+            navigator.mediaSession.playbackState = 'paused';
+          }
+        },
+      });
+      activeBufferCancelRef.current = playback.cancel;
+
+      if (mountedRef.current) {
+        setIsPlaying(true);
+        setPlaybackId((n) => n + 1);
+      }
       startSilentKeepAlive();
 
-      if ('mediaSession' in navigator) {
+      if (typeof navigator !== 'undefined' && 'mediaSession' in navigator) {
         navigator.mediaSession.playbackState = 'playing';
       }
-    } catch (err) {
-      console.error('Audio playback error:', err);
-      setIsPlaying(false);
-    }
-  }, [getAudioContext, startSilentKeepAlive]);
 
-  /**
-   * Stop all audio playback (cloud TTS).
-   */
-  const stopAudio = useCallback(() => {
-    if (currentSourceRef.current) {
-      try {
-        currentSourceRef.current.stop();
-      } catch {
-        // Already stopped
+      if (playback.promise) {
+        await playback.promise;
       }
-      currentSourceRef.current = null;
+      return true;
+    } catch (err) {
+      if (playbackGenRef.current !== gen) return false;
+      console.error('Audio playback error:', err);
+      onAudioErrorRef.current?.('Audio playback failed.');
+      if (mountedRef.current) setIsPlaying(false);
+      stopSilentKeepAlive();
+      return false;
     }
-    analyserRef.current = null;
-    setIsPlaying(false);
-    stopSilentKeepAlive();
+  }, [getRunningAudioContext, startSilentKeepAlive, stopSilentKeepAlive]);
 
-    if ('mediaSession' in navigator) {
-      navigator.mediaSession.playbackState = 'paused';
-    }
-  }, [stopSilentKeepAlive]);
+  const playAudio = useCallback(
+    (audioData, options = {}) => playAudioInternal(audioData, { ...options, waitForEnd: false }),
+    [playAudioInternal],
+  );
 
-  // ── Browser-native TTS (SpeechSynthesis API) ───────────────────────
+  const playAudioAndWait = useCallback(
+    (audioData, options = {}) => playAudioInternal(audioData, { ...options, waitForEnd: true }),
+    [playAudioInternal],
+  );
 
-  /**
-   * Speak text using the browser's built-in speechSynthesis.
-   * Strips markdown/code blocks for cleaner speech.
-   *
-   * @param {string} text - The text to speak
-   * @param {object} options - { rate, pitch, volume, voiceURI, lang }
-   */
-  const speakText = useCallback((text, options = {}) => {
-    if (!('speechSynthesis' in window)) {
+  /** Speak text using the browser's built-in SpeechSynthesis. */
+  const speakTextInternal = useCallback((text, options = {}, { waitForEnd = false } = {}) => {
+    if (typeof window === 'undefined' || !('speechSynthesis' in window)) {
       console.warn('SpeechSynthesis not supported in this browser');
-      return;
+      onAudioErrorRef.current?.('Browser speech synthesis is not supported on this device.');
+      return waitForEnd ? Promise.resolve() : undefined;
     }
 
-    // Cancel any ongoing speech or cloud audio
-    window.speechSynthesis.cancel();
-    stopAudio();
+    if (options.interrupt !== false) {
+      stopAudio();
+      const prevCancels = Array.from(activeSpeechCancelsRef.current);
+      activeSpeechCancelsRef.current.clear();
+      if (prevCancels.length > 0) {
+        for (const cancelPrev of prevCancels) cancelPrev();
+      } else {
+        window.speechSynthesis.cancel();
+      }
+    } else if (currentSourceRef.current || activeBufferCancelRef.current) {
+      stopAudio();
+    }
 
-    // Strip markdown for cleaner speech
-    const cleanText = text
-      .replace(/```[\s\S]*?```/g, ' code block ')
-      .replace(/`([^`]+)`/g, '$1')
-      .replace(/\*\*(.*?)\*\*/g, '$1')
-      .replace(/!\[.*?\]\(.*?\)/g, '')
-      .replace(/\[([^\]]+)\]\([^)]+\)/g, '$1')
-      .replace(/[#*_~>]/g, '')
-      .replace(/\n{3,}/g, '\n\n')
-      .trim();
-
-    if (!cleanText) return;
-
-    const utterance = new SpeechSynthesisUtterance(cleanText);
-    utterance.rate = options.rate ?? 1.0;
-    utterance.pitch = options.pitch ?? 1.0;
-    utterance.volume = options.volume ?? 1.0;
-
-    // Select voice
+    const gen = ++playbackGenRef.current;
     const voices = voicesRef.current.length
       ? voicesRef.current
       : window.speechSynthesis.getVoices();
-    if (options.voiceURI) {
-      const voice = voices.find((v) => v.voiceURI === options.voiceURI);
-      if (voice) utterance.voice = voice;
-    } else if (options.lang) {
-      const voice = voices.find((v) => v.lang.startsWith(options.lang));
-      if (voice) utterance.voice = voice;
+
+    let handleCancel = null;
+    let settledLocally = false;
+
+    const handle = runBrowserUtterance({
+      speechSynthesis: window.speechSynthesis,
+      createUtterance: (cleanText) => new SpeechSynthesisUtterance(cleanText),
+      text,
+      rate: options.rate ?? 1.0,
+      pitch: options.pitch ?? 1.0,
+      volume: options.volume ?? 1.0,
+      voices,
+      voiceURI: options.voiceURI || '',
+      lang: options.lang || '',
+      signal: options.signal || null,
+      waitForEnd,
+      onRetainUtterance: (u) => {
+        activeUtterancesRef.current.add(u);
+      },
+      onReleaseUtterance: (u) => {
+        activeUtterancesRef.current.delete(u);
+      },
+      onStart: () => {
+        if (!mountedRef.current) return;
+        if (options.interrupt !== false && playbackGenRef.current !== gen) return;
+        setIsSpeaking(true);
+        startSilentKeepAlive();
+      },
+      onError: (event) => {
+        if (options.interrupt !== false && playbackGenRef.current !== gen) return;
+        if (event?.error !== 'canceled' && event?.error !== 'interrupted') {
+          console.warn('Speech synthesis error:', event?.error || 'unknown');
+          onAudioErrorRef.current?.('Browser speech playback failed.');
+        }
+      },
+      onStall: ({ speaking, pending }) => {
+        if (options.interrupt !== false && playbackGenRef.current !== gen) return;
+        console.warn('Browser speech utterance stalled and was reset:', { speaking, pending });
+      },
+      onSettled: () => {
+        settledLocally = true;
+        if (handleCancel) {
+          activeSpeechCancelsRef.current.delete(handleCancel);
+        }
+        if (activeSpeechCancelsRef.current.size === 0) {
+          if (mountedRef.current) setIsSpeaking(false);
+          if (!currentSourceRef.current) stopSilentKeepAlive();
+        }
+      },
+    });
+    handleCancel = handle.cancel;
+    if (!settledLocally) {
+      activeSpeechCancelsRef.current.add(handleCancel);
     }
-
-    utterance.onstart = () => {
-      setIsSpeaking(true);
-      startSilentKeepAlive();
-    };
-
-    utterance.onend = () => {
-      setIsSpeaking(false);
-      stopSilentKeepAlive();
-    };
-
-    utterance.onerror = (event) => {
-      console.error('Speech synthesis error:', event.error);
-      setIsSpeaking(false);
-      stopSilentKeepAlive();
-    };
-
-    window.speechSynthesis.speak(utterance);
+    return handle.promise;
   }, [startSilentKeepAlive, stopAudio, stopSilentKeepAlive]);
 
-  /**
-   * Stop browser TTS playback.
-   */
-  const stopSpeaking = useCallback(() => {
-    if ('speechSynthesis' in window) {
-      window.speechSynthesis.cancel();
-    }
-    setIsSpeaking(false);
-  }, []);
+  const speakText = useCallback(
+    (text, options = {}) => {
+      speakTextInternal(text, options, { waitForEnd: false });
+    },
+    [speakTextInternal],
+  );
 
-  /**
-   * Get available browser TTS voices.
-   */
-  const getAvailableVoices = useCallback(() => {
-    if (!('speechSynthesis' in window)) return [];
-    return voicesRef.current.length
-      ? voicesRef.current
-      : window.speechSynthesis.getVoices();
-  }, []);
+  const speakTextAndWait = useCallback(
+    (text, options = {}) => speakTextInternal(text, options, { waitForEnd: true }),
+    [speakTextInternal],
+  );
 
-  /**
-   * Stop ALL audio (both cloud and browser TTS).
-   */
   const stopAll = useCallback(() => {
     stopAudio();
     stopSpeaking();
   }, [stopAudio, stopSpeaking]);
 
-  // Cleanup on unmount
   useEffect(() => {
+    mountedRef.current = true;
     return () => {
+      mountedRef.current = false;
       stopAudio();
       stopSpeaking();
       stopSilentKeepAlive();
       if (audioContextRef.current) {
         audioContextRef.current.close().catch(() => {});
+        audioContextRef.current = null;
       }
     };
-  }, []);
+  }, [stopAudio, stopSpeaking, stopSilentKeepAlive]);
 
   return {
     playAudio,
+    playAudioAndWait,
     stopAudio,
     isPlaying,
+    playbackId,
     speakText,
+    speakTextAndWait,
     stopSpeaking,
     isSpeaking,
-    getAvailableVoices,
     stopAll,
     analyserRef,
   };

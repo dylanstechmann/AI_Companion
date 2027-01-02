@@ -39,8 +39,7 @@ python3 $P exa "papers about organoid oxygen transport"
    quoting it — snippets and titles are frequently wrong or out of date.
 3. **Keep reads bounded** (`max_chars`) and cache what matters into the repo's
    docs or scratch space instead of re-fetching.
-4. **For scientific claims, prefer the literature stack** (`literature-search`
-   skill) over web pages; vendor docs and protocol pages are fine for product
-   facts, parameters and installation instructions.
+4. **Prefer primary sources** (official vendor docs, RFCs, peer-reviewed papers)
+   over secondary summaries or blog reposts.
 5. **No writes through these tools.** They fetch and scrape only; anything that
    would mutate an external service is out of scope here.

@@ -1,90 +1,72 @@
-import { defineConfig } from 'vite';
+import { defineConfig, loadEnv } from 'vite';
 import react from '@vitejs/plugin-react';
 import { VitePWA } from 'vite-plugin-pwa';
+import { matchesAppNavigation, handleNavigationFetchSuccess } from './src/pwaNavigation.js';
+import { resolveManualChunk } from './src/utils/lazyChunk.js';
 
-export default defineConfig({
-  plugins: [
-    react(),
-    VitePWA({
-      registerType: 'autoUpdate',
-      includeAssets: ['vite.svg', 'offline.html', 'icons/*.png'],
-      manifest: {
-        name: 'AI Companion',
-        short_name: 'AI Companion',
-        description: 'Your private, self-hosted AI companion with voice interaction, 3D avatars, and persistent memory.',
-        id: '/?source=pwa',
-        theme_color: '#0a0a1a',
-        background_color: '#0a0a1a',
-        display: 'standalone',
-        display_override: ['window-controls-overlay', 'standalone', 'minimal-ui'],
-        orientation: 'portrait',
-        start_url: '/',
-        scope: '/',
-        categories: ['lifestyle', 'productivity', 'utilities'],
-        icons: [
-          {
-            src: '/icons/icon-192x192.png',
-            sizes: '192x192',
-            type: 'image/png',
-            purpose: 'any maskable',
-          },
-          {
-            src: '/icons/icon-512x512.png',
-            sizes: '512x512',
-            type: 'image/png',
-            purpose: 'any maskable',
-          },
-        ],
-        shortcuts: [
-          {
-            name: 'Start Voice Chat',
-            short_name: 'Voice',
-            description: 'Jump straight into hands-free voice chat',
-            url: '/?mode=voice',
-            icons: [{ src: '/icons/icon-192x192.png', sizes: '192x192' }],
-          },
-          {
-            name: '3D Avatars',
-            short_name: 'Avatars',
-            description: 'Switch or customize your 3D companion avatar',
-            url: '/?tab=characters',
-            icons: [{ src: '/icons/icon-192x192.png', sizes: '192x192' }],
-          },
-        ],
-      },
-      workbox: {
-        globPatterns: ['**/*.{js,css,html,ico,png,svg,woff2}'],
-        // Let the navigation strategy handle the entry document, including shortcuts.
-        globIgnores: ['**/node_modules/**/*', '**/index.html'],
-        navigateFallback: null,
-        runtimeCaching: [{
-          urlPattern: ({ request, sameOrigin, url }) =>
-            sameOrigin && request.mode === 'navigate' &&
-            (url.pathname === '/' || url.pathname === '/index.html'),
-          handler: 'NetworkOnly',
-          options: {
-            plugins: [{
-              fetchDidSucceed: ({ response }) => {
-                if (response.status >= 500) throw new Error('Companion frontend unavailable');
-                return response;
-              },
-            }],
-            precacheFallback: { fallbackURL: '/offline.html' },
-          },
-        }],
-      },
-    }),
-  ],
-  server: {
-    host: true,
-    allowedHosts: true,
-    port: 3000,
-    proxy: {
-      '/api': {
-        target: 'http://backend:8000',
-        changeOrigin: true,
-        secure: false,
+function resolveAllowedHosts(rawValue) {
+  const cleaned = (rawValue || '').trim();
+  if (!cleaned) return {};
+  if (cleaned.toLowerCase() === 'true') return { allowedHosts: true };
+  const hosts = cleaned
+    .split(',')
+    .map((h) => h.trim())
+    .filter(Boolean);
+  return hosts.length > 0 ? { allowedHosts: hosts } : {};
+}
+
+export default defineConfig(({ mode }) => {
+  // Load VITE_* from the repository root .env for non-Docker local dev, with process.env taking precedence.
+  const env = { ...loadEnv(mode, '..', 'VITE_'), ...process.env };
+  return {
+    plugins: [
+      react(),
+      VitePWA({
+        registerType: 'autoUpdate',
+        manifest: false,
+        workbox: {
+          globPatterns: ['**/*.{js,css,html,ico,png,svg,woff2}'],
+          // Let the navigation strategy handle the entry document, including shortcuts.
+          // Async 3D vendor chunks (~1 MB) are loaded on demand and cached via immutable asset headers.
+          globIgnores: [
+            '**/node_modules/**/*',
+            '**/index.html',
+            '**/assets/vendor-three-*.js',
+            '**/assets/vendor-r3f-*.js',
+          ],
+          navigateFallback: null,
+          importScripts: ['/sw-push.js'],
+          runtimeCaching: [{
+            urlPattern: matchesAppNavigation,
+            handler: 'NetworkOnly',
+            options: {
+              plugins: [{
+                fetchDidSucceed: handleNavigationFetchSuccess,
+              }],
+              precacheFallback: { fallbackURL: '/offline.html' },
+            },
+          }],
+        },
+      }),
+    ],
+    build: {
+      rollupOptions: {
+        output: {
+          manualChunks: resolveManualChunk,
+        },
       },
     },
-  },
+    server: {
+      host: true,
+      ...resolveAllowedHosts(env.VITE_ALLOWED_HOSTS),
+      port: 3000,
+      proxy: {
+        '/api': {
+          target: env.VITE_API_PROXY_TARGET || 'http://localhost:8000',
+          changeOrigin: true,
+          secure: false,
+        },
+      },
+    },
+  };
 });

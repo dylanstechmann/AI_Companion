@@ -1,17 +1,22 @@
-import React, { useEffect, useState } from 'react';
+import { readErrorDetail } from '../api.js';
+import { useEffect, useState } from 'react';
 import { LogIn, UserPlus, Mail, Lock, User } from 'lucide-react';
 
 export default function LoginPage({ onAuthSuccess }) {
   const [mode, setMode] = useState('login'); // 'login' | 'register'
   const [options, setOptions] = useState({ registration_enabled: false, demo_enabled: false });
+
   useEffect(() => {
     let active = true;
     fetch('/api/auth/options', { cache: 'no-store' })
-      .then((response) => response.ok ? response.json() : null)
-      .then((data) => { if (active && data) setOptions(data); })
+      .then((response) => (response.ok ? response.json() : null))
+      .then((data) => {
+        if (active && data) setOptions(data);
+      })
       .catch(() => {});
     return () => { active = false; };
   }, []);
+
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
   const [displayName, setDisplayName] = useState('');
@@ -35,10 +40,11 @@ export default function LoginPage({ onAuthSuccess }) {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(body),
       });
-      const data = await res.json();
       if (!res.ok) {
-        throw new Error(data.detail || data.message || 'Authentication failed');
+        const detail = await readErrorDetail(res, 'Authentication failed');
+        throw new Error(detail);
       }
+      const data = await res.json();
       onAuthSuccess(data.user, data.tokens || data);
     } catch (err) {
       setError(err.message || 'Something went wrong');
@@ -52,10 +58,11 @@ export default function LoginPage({ onAuthSuccess }) {
     setLoading(true);
     try {
       const res = await fetch('/api/auth/demo', { method: 'POST' });
-      const data = await res.json();
       if (!res.ok) {
-        throw new Error(data.detail || data.message || 'Demo login failed');
+        const detail = await readErrorDetail(res, 'Demo login failed');
+        throw new Error(detail);
       }
+      const data = await res.json();
       onAuthSuccess(data.user, data.tokens || data);
     } catch (err) {
       setError(err.message || 'Demo mode unavailable');
@@ -65,22 +72,25 @@ export default function LoginPage({ onAuthSuccess }) {
   };
 
   return (
-    <div className="auth-page">
+    <main className="auth-page">
       <div className="auth-card">
         <h1 className="auth-title">
           {mode === 'login' ? <LogIn size={28} /> : <UserPlus size={28} />}
           {mode === 'login' ? ' Welcome Back' : ' Create Account'}
         </h1>
 
-        {error && <div className="auth-error">{error}</div>}
+        {error && <div className="auth-error" role="alert">{error}</div>}
 
         <form onSubmit={handleSubmit} className="auth-form">
           {mode === 'register' && (
             <div className="auth-field">
-              <User size={18} className="auth-field-icon" />
+              <User size={18} className="auth-field-icon" aria-hidden="true" />
               <input
+                id="auth-display-name"
                 className="auth-input"
                 type="text"
+                autoComplete="name"
+                aria-label="Display name"
                 placeholder="Display name"
                 value={displayName}
                 onChange={(e) => setDisplayName(e.target.value)}
@@ -90,10 +100,13 @@ export default function LoginPage({ onAuthSuccess }) {
           )}
 
           <div className="auth-field">
-            <Mail size={18} className="auth-field-icon" />
+            <Mail size={18} className="auth-field-icon" aria-hidden="true" />
             <input
+              id="auth-email"
               className="auth-input"
               type="email"
+              autoComplete="email"
+              aria-label="Email"
               placeholder="Email"
               value={email}
               onChange={(e) => setEmail(e.target.value)}
@@ -102,16 +115,26 @@ export default function LoginPage({ onAuthSuccess }) {
           </div>
 
           <div className="auth-field">
-            <Lock size={18} className="auth-field-icon" />
+            <Lock size={18} className="auth-field-icon" aria-hidden="true" />
             <input
+              id="auth-password"
               className="auth-input"
               type="password"
-              placeholder="Password"
+              autoComplete={mode === 'login' ? 'current-password' : 'new-password'}
+              aria-label="Password"
+              aria-describedby={mode === 'register' ? 'auth-password-hint' : undefined}
+              placeholder={mode === 'register' ? 'Password (min. 8 characters)' : 'Password'}
               value={password}
               onChange={(e) => setPassword(e.target.value)}
+              minLength={mode === 'register' ? 8 : undefined}
               required
             />
           </div>
+          {mode === 'register' && (
+            <p id="auth-password-hint" className="settings-hint" style={{ marginTop: '-8px', textAlign: 'left' }}>
+              Must be at least 8 characters.
+            </p>
+          )}
 
           <button className="auth-btn" type="submit" disabled={loading}>
             {loading
@@ -123,25 +146,45 @@ export default function LoginPage({ onAuthSuccess }) {
         </form>
 
         {options.demo_enabled && (
-          <button className="auth-demo-btn" onClick={handleDemo} disabled={loading}>
+          <button type="button" className="auth-demo-btn" onClick={handleDemo} disabled={loading}>
             Try Demo Mode
           </button>
         )}
 
-        {options.registration_enabled && <div className="auth-toggle">
-          {mode === 'login' ? (
-            <>
-              Don't have an account?{' '}
-              <span onClick={() => setMode('register')}>Register</span>
-            </>
-          ) : (
-            <>
-              Already have an account?{' '}
-              <span onClick={() => setMode('login')}>Log In</span>
-            </>
-          )}
-        </div>}
+        {options.registration_enabled && (
+          <div className="auth-toggle">
+            {mode === 'login' ? (
+              <>
+                Don&apos;t have an account?{' '}
+                <button
+                  type="button"
+                  className="auth-toggle-btn"
+                  onClick={() => {
+                    setError('');
+                    setMode('register');
+                  }}
+                >
+                  Register
+                </button>
+              </>
+            ) : (
+              <>
+                Already have an account?{' '}
+                <button
+                  type="button"
+                  className="auth-toggle-btn"
+                  onClick={() => {
+                    setError('');
+                    setMode('login');
+                  }}
+                >
+                  Log In
+                </button>
+              </>
+            )}
+          </div>
+        )}
       </div>
-    </div>
+    </main>
   );
 }

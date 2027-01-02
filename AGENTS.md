@@ -5,14 +5,16 @@ Open this repo only when the user named it. It is a self-hosted voice/memory com
 ## Do not
 
 - Commit `.env`, API keys, `data/`, or Chroma stores.
-- Treat the README roadmap checkboxes as implemented. Read the file before claiming an endpoint exists.
+- Claim features or endpoints exist without reading the corresponding module first.
 - Widen the code-execution sandbox or bind services off localhost.
-- Add medical, dosing, or crisis-counseling behavior. If a user message looks like a crisis, the product should point at local emergency services / 988, not role-play treatment.
+- Add medical, dosing, or crisis-counseling behavior, including role-playing treatment.
+- Add built-in hotline or emergency-contact referrals to the app's prompts or UI. Intentional product decision: AI Companion is a conversational companion, not a crisis-intervention service; it keeps the no-medical-advice/crisis-counseling boundary without 988/hotline/emergency-referral boilerplate. Do not restore referrals without an explicit owner request.
 
 ## First commands
 
 ```bash
 test -f .env.example && echo example_present
+# Requires a local .env file (copy .env.example to .env first if absent):
 docker compose config
 ```
 
@@ -36,12 +38,12 @@ This repo vendors its agent tooling (no secrets inside) so Claude Code,
 Cline, Codex, OpenCode, Kilo Code, Kimi Code and Grok share one setup:
 
 - `.mcp.json` — project MCP servers:
-  `scholar` (PubMed, OpenAlex, Semantic Scholar, CORE, ORCID, Crossref),
   `web` (Exa, Brave, Jina, Firecrawl), `github` (read-only, token via
-  `gh auth token`), `context7` (library docs), `playwright` (browser).  Also `blender` (Blender MCP; needs the addon running).
+  `gh auth token`), `context7` (library docs), `playwright` (browser), and
+  `blender` (Blender MCP on `localhost:9876`; needs the addon running).
 - `opencode.json` — the same servers for OpenCode;
   `AGENT_TOOLS.md` has merge snippets for Codex / Cline / Kilo Code and
   CLI fallbacks for Kimi / Grok.
-- `.claude/skills/` — project skills: literature-search, web-research, secrets-guard.
+- `.claude/skills/` — project skills: `web-research`, `secrets-guard`.
 - Keys: `~/.config/ai-keys.env` via the `agentkeys` loader — never in git,
   MCP config or chat. Run `secrets-guard` (`--staged`) before committing.

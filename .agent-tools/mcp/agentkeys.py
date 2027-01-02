@@ -1,4 +1,4 @@
-"""Shared provider-key loader for repo-vendored agent tools (scholar_mcp, web_mcp).
+"""Shared provider-key loader for repo-vendored agent tools (web_mcp).
 
 Lookup order for each key (first hit wins):
   1. process environment (so `aikeys`-loaded shells and harness env overrides work)

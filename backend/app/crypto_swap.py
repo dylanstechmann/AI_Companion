@@ -18,11 +18,12 @@ IMPORTANT — honesty note:
 from __future__ import annotations
 
 import logging
+import re
 from typing import Any
 
 import httpx
 
-from app.config import get_settings
+from app import config
 
 logger = logging.getLogger(__name__)
 
@@ -35,6 +36,8 @@ _FALLBACK_RATES = {
     "USDT": 1.0,
 }
 
+_SYMBOL_RE = re.compile(r"^[A-Z0-9]{1,12}$")
+
 
 async def _fetch_live_rate(crypto_currency: str) -> tuple[float, bool]:
     """Return ``(rate_in_usd, is_live)`` for the given asset.
@@ -42,7 +45,9 @@ async def _fetch_live_rate(crypto_currency: str) -> tuple[float, bool]:
     Uses Coinbase's public spot-price endpoint (no auth required). On any
     failure it returns the static fallback estimate with ``is_live=False``.
     """
-    symbol = crypto_currency.upper()
+    symbol = str(crypto_currency or "").strip().upper()
+    if not _SYMBOL_RE.match(symbol):
+        return 1.0, False
     if symbol in ("USDC", "USDT", "USD"):
         return 1.0, True
     try:
@@ -72,13 +77,11 @@ async def swap_crypto_to_stablecoin(
     NOTE: This is a simulation — no funds are moved. The returned dict always
     has ``executed: False`` and ``status: "simulated"``.
     """
-    settings = get_settings()
+    settings = config.get_settings()
     rate, is_live = await _fetch_live_rate(crypto_currency)
     usd_value = crypto_amount * rate
     stablecoin_amount = usd_value  # 1 USDC ≈ 1 USD
 
-    # If exchange credentials are present, be explicit that real trading is not
-    # wired up — do NOT pretend a trade happened.
     exchange_configured = bool(settings.EXCHANGE_API_KEY and settings.EXCHANGE_API_SECRET)
     if exchange_configured:
         logger.warning(

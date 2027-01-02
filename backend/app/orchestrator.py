@@ -1,62 +1,38 @@
 """
 AI Companion – Multi-Agent Orchestrator
 ========================================
-The :class:`AgentOrchestrator` decomposes complex user requests into a set of
-inter-dependent sub-tasks, dispatches each sub-task to the most appropriate
-specialised agent (see :mod:`app.agents`), executes independent sub-tasks
-concurrently, feeds the outputs of upstream tasks into their dependents, and
-finally synthesises all agent outputs into a single coherent response.
-
-The orchestrator is designed to be driven asynchronously and to stream
-progress events to the caller (typically a FastAPI endpoint) so the UI can
-render task-by-task updates in real time.
-
-Key components
---------------
-* :class:`AgentTask`         – Typed dict describing a single planned sub-task.
-* :class:`AgentOrchestrator` – The orchestrator itself (plan → execute → merge).
+Plans complex user requests into sub-tasks, dispatches them concurrently to
+specialised agents, streams progress events, and synthesises results.
 """
 
 from __future__ import annotations
 
 import asyncio
+import base64
+from contextlib import aclosing, suppress
+import inspect
 import json
 import logging
 import re
-from typing import Any, AsyncGenerator, TypedDict
+import time
+from typing import AsyncGenerator, Optional, TypedDict
 
-import openai
+import anyio
 
+from app import config
 from app.agents import AGENT_REGISTRY, BaseAgent, get_agent
-from app.config import get_settings
+from app.http_utils import sanitize_log_value
 
 logger = logging.getLogger(__name__)
 
+_MAX_PLANNED_TASKS = 8
+_MAX_CONCURRENT_AGENTS = 4
+_TASK_TIMEOUT_SECONDS = 120.0
+_ORCHESTRATION_TIMEOUT_SECONDS = 300.0
+_BATCH_DONE = object()
 
-# =========================================================================
-# Type definitions
-# =========================================================================
 
 class AgentTask(TypedDict):
-    """Structured description of a single sub-task produced by the planner.
-
-    Attributes
-    ----------
-    id:
-        Numeric task identifier (used by other tasks' ``dependencies``).
-    agent:
-        Name of the agent to run – one of ``"research"``, ``"writer"``,
-        ``"code"``, ``"analysis"`` (keys of :data:`app.agents.AGENT_REGISTRY`).
-    description:
-        Short human-readable summary of what the task should accomplish.
-    dependencies:
-        List of task ids whose results must be available before this task
-        can start.
-    input:
-        Context / instructions passed into the agent alongside its
-        ``description``.
-    """
-
     id: int
     agent: str
     description: str
@@ -64,11 +40,6 @@ class AgentTask(TypedDict):
     input: str
 
 
-# =========================================================================
-# Orchestrator
-# =========================================================================
-
-#: Fallback task used when the planner returns an unparseable response.
 _FALLBACK_SINGLE_TASK: AgentTask = {
     "id": 0,
     "agent": "research",
@@ -78,16 +49,16 @@ _FALLBACK_SINGLE_TASK: AgentTask = {
 }
 
 
+def _make_fallback_task(user_request: str) -> dict:
+    task = dict(_FALLBACK_SINGLE_TASK)
+    task["dependencies"] = []
+    task["input"] = user_request
+    return task
+
+
 class AgentOrchestrator:
-    """Plan, execute, and merge multi-agent workflows.
+    """Plan, execute, and merge multi-agent workflows."""
 
-    The orchestrator owns a dedicated OpenRouter async client (used for the
-    *planning* and *merging* LLM calls; sub-task execution is delegated to
-    the individual :class:`~app.agents.BaseAgent` instances, which create
-    their own clients).
-    """
-
-    #: System prompt instructing the LLM to act as a task planner.
     _PLANNER_SYSTEM_PROMPT = (
         "You are the Planner for a multi-agent AI Companion system.\n"
         "Your job is to decompose a complex user request into a set of "
@@ -117,7 +88,6 @@ class AgentOrchestrator:
         '"input": "context for the agent"}]}'
     )
 
-    #: System prompt instructing the LLM to merge agent outputs.
     _MERGER_SYSTEM_PROMPT = (
         "You are the Merger for a multi-agent AI Companion system.\n"
         "Several specialised agents have each completed a sub-task. You are "
@@ -127,16 +97,20 @@ class AgentOrchestrator:
         "- Integrate information rather than listing agent outputs verbatim.\n"
         "- Resolve contradictions by preferring research/analysis findings.\n"
         "- Preserve any file paths or citations produced by the agents.\n"
+        "- PDFs are attached separately with a download button; mention them, "
+        "but do not make up a path or link.\n"
         "- If only one agent ran, you may lightly polish its output.\n"
         "- Do not invent information that is not present in the results."
     )
 
     def __init__(self) -> None:
-        """Create the orchestrator with its own OpenRouter async client."""
-        settings = get_settings()
+        import openai  # noqa: PLC0415
+
+        settings = config.get_settings()
         self._client = openai.AsyncOpenAI(
             api_key=settings.OPENROUTER_API_KEY,
             base_url="https://openrouter.ai/api/v1",
+            timeout=60.0,
         )
         self._model = settings.LLM_MODEL
         logger.info(
@@ -145,18 +119,18 @@ class AgentOrchestrator:
             list(AGENT_REGISTRY),
         )
 
+    async def close(self) -> None:
+        """Close the OpenRouter async client cleanly."""
+        close_fn = getattr(self._client, "close", None)
+        if callable(close_fn):
+            await close_fn()
+
     # ------------------------------------------------------------------
     # Planning
     # ------------------------------------------------------------------
 
     async def plan(self, user_request: str) -> list[dict]:
-        """Decompose *user_request* into a list of sub-task dicts.
-
-        Calls the LLM with a planning prompt and parses the JSON response.
-        Returns a list of plain dicts shaped like :class:`AgentTask` so the
-        caller can iterate / serialise them freely. Falls back to a single
-        research task if the LLM response cannot be parsed.
-        """
+        """Decompose *user_request* into a list of sub-task dicts."""
         logger.info("Planning sub-tasks for request (%d chars).", len(user_request))
         try:
             response = await self._client.chat.completions.create(
@@ -168,35 +142,29 @@ class AgentOrchestrator:
                 max_tokens=2048,
                 temperature=0.3,
             )
+            if not getattr(response, "choices", None):
+                logger.warning("Planner LLM returned empty choices; using fallback single task.")
+                return [_make_fallback_task(user_request)]
+            raw = response.choices[0].message.content or ""
         except Exception:
             logger.exception("Planner LLM call failed; using fallback single task.")
-            return [dict(_FALLBACK_SINGLE_TASK)]
+            return [_make_fallback_task(user_request)]
 
-        raw = response.choices[0].message.content or ""
         tasks = self._parse_plan_json(raw)
 
         if not tasks:
-            logger.warning(
-                "Planner produced no usable tasks; using fallback. Raw=%s",
-                raw[:500],
-            )
-            return [dict(_FALLBACK_SINGLE_TASK)]
+            logger.warning("Planner produced no usable tasks; using fallback.")
+            return [_make_fallback_task(user_request)]
 
         logger.info("Planner produced %d task(s).", len(tasks))
         return tasks
 
     @staticmethod
     def _parse_plan_json(raw: str) -> list[dict]:
-        """Extract and validate the task list from a raw LLM response.
-
-        Tolerates responses that wrap the JSON in markdown fences or
-        surround it with stray prose.
-        """
-        # Strip markdown code fences if present.
+        """Extract and validate the task list from a raw LLM response."""
         fence_match = re.search(r"```(?:json)?\s*(\{.*\})\s*```", raw, re.DOTALL)
         candidate = fence_match.group(1) if fence_match else raw
 
-        # Fall back to the first {...} block if the whole string isn't JSON.
         if not candidate.strip().startswith("{"):
             brace_match = re.search(r"\{.*\}", candidate, re.DOTALL)
             if not brace_match:
@@ -206,7 +174,7 @@ class AgentOrchestrator:
         try:
             data = json.loads(candidate)
         except json.JSONDecodeError:
-            logger.warning("Failed to parse planner JSON: %s", candidate[:500])
+            logger.warning("Failed to parse planner JSON output (%d chars).", len(candidate))
             return []
 
         raw_tasks = data.get("tasks") if isinstance(data, dict) else None
@@ -214,14 +182,15 @@ class AgentOrchestrator:
             return []
 
         tasks: list[dict] = []
+        seen_ids: set[int] = set()
         for entry in raw_tasks:
             if not isinstance(entry, dict):
                 continue
             agent_name = str(entry.get("agent", "")).strip().lower()
             if agent_name not in AGENT_REGISTRY:
                 logger.warning(
-                    "Planner returned unknown agent '%s'; skipping task.",
-                    agent_name,
+                    "Planner returned unknown agent %r; skipping task.",
+                    sanitize_log_value(agent_name, 64),
                 )
                 continue
             deps = entry.get("dependencies", [])
@@ -231,17 +200,27 @@ class AgentOrchestrator:
                 task_id = int(entry.get("id", len(tasks)))
             except (TypeError, ValueError):
                 task_id = len(tasks)
+            while task_id in seen_ids:
+                task_id += 1
+            seen_ids.add(task_id)
+            clean_deps: list[int] = []
+            for d in deps:
+                if str(d).lstrip("-").isdigit():
+                    dep_id = int(d)
+                    if dep_id != task_id and dep_id not in clean_deps:
+                        clean_deps.append(dep_id)
             tasks.append(
                 {
                     "id": task_id,
                     "agent": agent_name,
                     "description": str(entry.get("description", "")),
-                    "dependencies": [
-                        int(d) for d in deps if str(d).lstrip("-").isdigit()
-                    ],
+                    "dependencies": clean_deps,
                     "input": str(entry.get("input", "")),
                 }
             )
+            if len(tasks) >= _MAX_PLANNED_TASKS:
+                logger.warning("Planner output exceeded max task cap (%d); truncating.", _MAX_PLANNED_TASKS)
+                break
         return tasks
 
     # ------------------------------------------------------------------
@@ -249,39 +228,19 @@ class AgentOrchestrator:
     # ------------------------------------------------------------------
 
     async def execute(
-        self, tasks: list[dict]
+        self, tasks: list[dict], *, deadline: Optional[float] = None
     ) -> AsyncGenerator[dict, None]:
-        """Execute *tasks* respecting dependency ordering.
-
-        Tasks are grouped into "levels" – each level contains all tasks
-        whose dependencies have all been satisfied by previous levels.
-        Tasks within a level run concurrently via :func:`asyncio.gather`.
-
-        Progress events are yielded as dicts so callers can stream updates::
-
-            {"type": "task_started",  "task_id": N, "agent": "research"}
-            {"type": "task_output",   "task_id": N, "text": "..."}
-            {"type": "task_completed", "task_id": N, "result": "..."}
-            {"type": "all_completed", "results": {0: "...", 1: "..."}}
-
-        After all tasks finish, a final ``all_completed`` event is yielded
-        containing a mapping of ``{task_id: result}``.
-        """
-        async for event in self._execute_streaming(tasks):
-            yield event
-
-    async def _execute_streaming(
-        self, tasks: list[dict]
-    ) -> AsyncGenerator[dict, None]:
-        """Execute tasks with live progress events, yielding each event.
-
-        Tasks at the same dependency level run concurrently via
-        :func:`asyncio.gather`; events from concurrent tasks may interleave.
-        """
+        """Execute tasks with live progress events, per-task timeouts, and cancellation cleanup."""
         results: dict[int, str] = {}
+        tainted_tasks: set[int] = set()
         pending: list[dict] = list(tasks)
 
         while pending:
+            if deadline is not None and time.monotonic() >= deadline:
+                raise TimeoutError(
+                    f"Orchestration exceeded total deadline of {int(_ORCHESTRATION_TIMEOUT_SECONDS)}s."
+                )
+
             ready = [
                 t for t in pending
                 if all(d in results for d in t.get("dependencies", []))
@@ -294,71 +253,137 @@ class AgentOrchestrator:
                 )
                 ready = pending
 
-            # Kick off all ready tasks concurrently. Each task pushes its
-            # own events into a shared asyncio.Queue so we can stream them
-            # in arrival order.
-            queue: asyncio.Queue[dict] = asyncio.Queue()
-            done_flag = asyncio.Event()
+            queue: asyncio.Queue[object] = asyncio.Queue()
+            sem = asyncio.Semaphore(_MAX_CONCURRENT_AGENTS)
 
             async def run_one(task: dict) -> None:
-                task_id = task["id"]
-                agent_name = task["agent"]
-                await queue.put(
-                    {"type": "task_started", "task_id": task_id, "agent": agent_name}
-                )
-                # Build context from dependency results.
-                dep_context = ""
-                for dep_id in task.get("dependencies", []):
-                    dep_context += (
-                        f"\n\n[Result of task {dep_id}]\n"
-                        f"{results.get(dep_id, '')}"
-                    )
-                message = task.get("description", "")
-                user_input = task.get("input", "")
-                full_context = "\n\n".join(
-                    part for part in [user_input, dep_context.strip()] if part
-                )
-
-                try:
-                    agent: BaseAgent = get_agent(agent_name)
+                async with sem:
+                    task_id = task["id"]
+                    agent_name = task["agent"]
                     await queue.put(
-                        {
-                            "type": "task_output",
-                            "task_id": task_id,
-                            "text": f"Dispatching to {agent_name} agent: {message}",
-                        }
+                        {"type": "task_started", "task_id": task_id, "agent": agent_name}
                     )
-                    result_text = await agent.run(message, context=full_context)
-                except Exception as exc:
-                    logger.exception(
-                        "Task %d (%s) failed.", task_id, agent_name
+                    dep_ids = task.get("dependencies", [])
+                    dep_tainted = any(d in tainted_tasks for d in dep_ids)
+                    dep_context = ""
+                    for dep_id in dep_ids:
+                        dep_context += (
+                            f"\n\n[Result of task {dep_id}]\n"
+                            f"{results.get(dep_id, '')}"
+                        )
+                    message = task.get("description", "")
+                    user_input = task.get("input", "")
+                    full_context = "\n\n".join(
+                        part for part in [user_input, dep_context.strip()] if part
                     )
-                    result_text = f"[Error: {agent_name} agent failed – {exc}]"
 
-                results[task_id] = result_text
-                await queue.put(
-                    {
+                    agent: BaseAgent | None = None
+                    try:
+                        agent = get_agent(agent_name)
+                        await queue.put(
+                            {
+                                "type": "task_output",
+                                "task_id": task_id,
+                                "text": f"Dispatching to {agent_name} agent.",
+                            }
+                        )
+                        task_timeout = _TASK_TIMEOUT_SECONDS
+                        if deadline is not None:
+                            remaining = deadline - time.monotonic()
+                            if remaining <= 0:
+                                raise TimeoutError("Orchestration deadline exceeded.")
+                            task_timeout = min(_TASK_TIMEOUT_SECONDS, remaining)
+                        run_kwargs: dict[str, object] = {"context": full_context}
+                        if dep_tainted:
+                            run_params = inspect.signature(agent.run).parameters
+                            if "has_untrusted_web" in run_params or any(
+                                p.kind == inspect.Parameter.VAR_KEYWORD
+                                for p in run_params.values()
+                            ):
+                                run_kwargs["has_untrusted_web"] = True
+                        result_text = await asyncio.wait_for(
+                            agent.run(message, **run_kwargs),
+                            timeout=task_timeout,
+                        )
+                    except (asyncio.TimeoutError, TimeoutError):
+                        logger.warning(
+                            "Task %d (%s) timed out.", task_id, agent_name
+                        )
+                        err_msg = f"{agent_name} agent timed out"
+                        results[task_id] = f"[Error: {err_msg}]"
+                        await queue.put(
+                            {
+                                "type": "task_failed",
+                                "task_id": task_id,
+                                "agent": agent_name,
+                                "error": err_msg,
+                            }
+                        )
+                        return
+                    except Exception:
+                        # The details stay in the log; this text reaches the browser and the merger.
+                        logger.exception("Task %d (%s) failed.", task_id, agent_name)
+                        err_msg = f"{agent_name} agent failed"
+                        results[task_id] = f"[Error: {err_msg}]"
+                        await queue.put(
+                            {
+                                "type": "task_failed",
+                                "task_id": task_id,
+                                "agent": agent_name,
+                                "error": err_msg,
+                            }
+                        )
+                        return
+                    finally:
+                        if agent is not None:
+                            with anyio.move_on_after(5.0, shield=True):
+                                with suppress(Exception):
+                                    await agent.close()
+
+                    results[task_id] = result_text
+                    if dep_tainted or getattr(agent, "used_external_web", False) is True:
+                        tainted_tasks.add(task_id)
+                    completed = {
                         "type": "task_completed",
                         "task_id": task_id,
                         "result": result_text,
                     }
-                )
+                    if agent.pdfs:
+                        # Agent runs are not stored, so the event carries the files.
+                        completed["pdfs"] = [
+                            base64.b64encode(body).decode("ascii") for body in agent.pdfs
+                        ]
+                    await queue.put(completed)
 
             async def runner() -> None:
-                await asyncio.gather(*(run_one(t) for t in ready))
-                done_flag.set()
+                try:
+                    await asyncio.gather(*(run_one(t) for t in ready))
+                finally:
+                    await queue.put(_BATCH_DONE)
 
             runner_task = asyncio.create_task(runner())
+            try:
+                while True:
+                    if deadline is not None:
+                        remaining = deadline - time.monotonic()
+                        if remaining <= 0:
+                            raise TimeoutError(
+                                f"Orchestration exceeded total deadline of {int(_ORCHESTRATION_TIMEOUT_SECONDS)}s."
+                            )
+                        event = await asyncio.wait_for(queue.get(), timeout=remaining)
+                    else:
+                        event = await queue.get()
+                    if event is _BATCH_DONE:
+                        break
+                    assert isinstance(event, dict)
+                    yield event
+                await runner_task
+            finally:
+                if not runner_task.done():
+                    runner_task.cancel()
+                    with anyio.move_on_after(5.0, shield=True):
+                        await asyncio.gather(runner_task, return_exceptions=True)
 
-            # Stream events as they arrive until all ready tasks finish.
-            while not (done_flag.is_set() and queue.empty()):
-                try:
-                    event = await asyncio.wait_for(queue.get(), timeout=0.1)
-                except asyncio.TimeoutError:
-                    continue
-                yield event
-
-            await runner_task
             pending = [t for t in pending if t not in ready]
 
         yield {"type": "all_completed", "results": dict(results)}
@@ -368,19 +393,11 @@ class AgentOrchestrator:
     # ------------------------------------------------------------------
 
     async def merge_results(self, results: dict) -> str:
-        """Synthesise all agent results into a single coherent response.
-
-        Parameters
-        ----------
-        results:
-            Mapping of ``{task_id: result_text}`` as produced by
-            :meth:`execute`.
-        """
+        """Synthesise all agent results into a single coherent response."""
         logger.info("Merging %d agent result(s).", len(results))
         if not results:
             return ""
         if len(results) == 1:
-            # Single result – no synthesis needed.
             return next(iter(results.values()))
 
         formatted = "\n\n".join(
@@ -396,7 +413,10 @@ class AgentOrchestrator:
                 max_tokens=4096,
                 temperature=0.5,
             )
-            merged = response.choices[0].message.content or ""
+            if not getattr(response, "choices", None):
+                merged = "\n\n".join(results.values())
+            else:
+                merged = response.choices[0].message.content or ""
         except Exception:
             logger.exception("Merger LLM call failed; concatenating raw results.")
             merged = "\n\n".join(results.values())
@@ -407,25 +427,28 @@ class AgentOrchestrator:
     # ------------------------------------------------------------------
 
     async def run(self, user_request: str) -> AsyncGenerator[dict, None]:
-        """Run the full plan → execute → merge pipeline.
-
-        Yields a stream of events:
-
-        * ``{"type": "plan", "tasks": [...]}``                – after planning
-        * ``{"type": "task_started", ...}``                   – per task start
-        * ``{"type": "task_output", ...}``                    – per task output
-        * ``{"type": "task_completed", ...}``                 – per task done
-        * ``{"type": "all_completed", "results": {...}}``      – all tasks done
-        * ``{"type": "final_result", "text": "..."}``         – after merging
-        """
-        tasks = await self.plan(user_request)
+        """Run the full plan -> execute -> merge pipeline within an overall deadline."""
+        deadline = time.monotonic() + _ORCHESTRATION_TIMEOUT_SECONDS
+        tasks = await asyncio.wait_for(
+            self.plan(user_request),
+            timeout=max(1.0, deadline - time.monotonic()),
+        )
         yield {"type": "plan", "tasks": tasks}
 
         results: dict[int, str] = {}
-        async for event in self.execute(tasks):
-            if event["type"] == "all_completed":
-                results = event["results"]
-            yield event
+        async with aclosing(self.execute(tasks, deadline=deadline)) as stream:
+            async for event in stream:
+                if event["type"] == "all_completed":
+                    results = event["results"]
+                yield event
 
-        merged = await self.merge_results(results)
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError(
+                f"Orchestration exceeded total deadline of {int(_ORCHESTRATION_TIMEOUT_SECONDS)}s."
+            )
+        merged = await asyncio.wait_for(
+            self.merge_results(results),
+            timeout=remaining,
+        )
         yield {"type": "final_result", "text": merged}
