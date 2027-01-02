@@ -98,16 +98,27 @@ test('App keeps AgentPanel mounted per user and reflects active background runs 
 
   // Guard against reintroducing `{showAgents && <AgentPanel ... />}`, which would
   // unmount the panel, discard local run state, and abort its SSE stream.
+  // Lazy mounting on first open must gate strictly on sticky `hasOpenedAgents`
+  // (never `showAgents`) and reset on logout or user switch.
   assert.doesNotMatch(
     appSource,
-    /showAgents\s*&&\s*<AgentPanel\b/,
+    /showAgents\s*&&\s*(?:<LazyLoadBoundary\b[\s\S]*?>\s*)?<AgentPanel\b/,
     'AgentPanel must not be conditionally mounted behind showAgents &&'
   );
-  const tagIndex = appSource.indexOf(tags[0]);
-  const beforeTag = appSource.slice(0, tagIndex).trimEnd();
-  assert.ok(
-    !beforeTag.endsWith('&&') && !beforeTag.endsWith('?'),
-    'AgentPanel must render unconditionally while the authenticated app is mounted'
+  assert.match(
+    appSource,
+    /\{hasOpenedAgents && \(\s*<LazyLoadBoundary[\s\S]*?visible=\{showAgents\}[\s\S]*?<AgentPanel\b/,
+    'AgentPanel must lazy-mount on sticky hasOpenedAgents and stay mounted while hidden'
+  );
+  assert.match(
+    logoutBlocks[0],
+    /\bsetHasOpenedAgents\(\s*false\s*\)/,
+    'handleLogout must reset hasOpenedAgents'
+  );
+  assert.match(
+    appSource,
+    /useEffect\(\(\) => \{\s*setHasOpenedAgents\(false\);[\s\S]*?\}, \[user\?\.id, fetchCharacters\]\)/,
+    'Changing user?.id must reset hasOpenedAgents so prior user streams cannot leak'
   );
 });
 

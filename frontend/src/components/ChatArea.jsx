@@ -1,5 +1,5 @@
 import { apiFetch, readErrorDetail } from '../api.js';
-import { classifyAvatarUrl } from '../utils/avatarModel.js';
+import { classifyAvatarUrl } from '../utils/avatarUrl.js';
 import { parseChatPdfIds } from '../utils/chatPdf.js';
 import {
   getEffectiveStarterPrompts,
@@ -46,7 +46,7 @@ import {
 import VoiceRecorder from './VoiceRecorder.jsx';
 import ImageCapture from './ImageCapture.jsx';
 import HumanAvatar3D from './HumanAvatar3D.jsx';
-import CodePanel from './CodePanel.jsx';
+import LazyLoadBoundary, { makeRetryableLazy } from './LazyLoadBoundary.jsx';
 import ChatPdfDownload from './ChatPdfDownload.jsx';
 import CompanionMeter from './CompanionMeter.jsx';
 import InlineMarkdown from './InlineMarkdown.jsx';
@@ -54,6 +54,8 @@ import useSSE from '../hooks/useSSE.js';
 import useBackgroundAudio from '../hooks/useBackgroundAudio.js';
 import useSentiment from '../hooks/useSentiment.js';
 import useAvatarAudio from '../hooks/useAvatarAudio.js';
+
+const CodePanel = makeRetryableLazy(() => import('./CodePanel.jsx'));
 
 function getBrowserVoices() {
   return typeof window !== 'undefined' && window.speechSynthesis?.getVoices
@@ -153,7 +155,14 @@ function renderMessageContent(content) {
         return (
           <div key={i} className="code-block-wrapper">
             <pre><code>{codeBody || language}</code></pre>
-            <CodePanel language={runnableLang} code={codeBody || code} />
+            <LazyLoadBoundary
+              label="code runner"
+              variant="inline"
+              resetKey={`${runnableLang}:${(codeBody || code).length}`}
+              onRetry={CodePanel.reset}
+            >
+              <CodePanel language={runnableLang} code={codeBody || code} />
+            </LazyLoadBoundary>
           </div>
         );
       }
@@ -175,7 +184,14 @@ function renderMessageContent(content) {
           return (
             <div key={i} className="code-block-wrapper">
               <pre><code>{codeBody}</code></pre>
-              <CodePanel language={runnableLang} code={codeBody} />
+              <LazyLoadBoundary
+                label="code runner"
+                variant="inline"
+                resetKey={`${runnableLang}:${codeBody.length}`}
+                onRetry={CodePanel.reset}
+              >
+                <CodePanel language={runnableLang} code={codeBody} />
+              </LazyLoadBoundary>
             </div>
           );
         }

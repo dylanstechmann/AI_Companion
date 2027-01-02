@@ -1,6 +1,7 @@
 import * as THREE from 'three';
 import { clone as cloneWithSkeleton } from 'three/addons/utils/SkeletonUtils.js';
 import { SKELETAL_BONES } from './avatarMotion.js';
+export { classifyAvatarUrl } from './avatarUrl.js';
 
 // Scene units. The camera, orbit target and floor shadow are placed for this height.
 const AVATAR_HEIGHT = 2.8;
@@ -62,22 +63,6 @@ export function captureAvatarRig(root) {
   });
   const hasRig = bones.has('head') && bones.has('upperarm_r') && bones.has('lowerarm_r');
   return { bones, hasRig };
-}
-
-const _IMAGE_EXT_RE = /\.(png|jpe?g|webp|gif)(?:[?#]|$)/i;
-
-/**
- * Classify an avatar URL as `'glb'`, `'image'`, or `'none'`.
- * `.glb` takes priority over generic `/avatars/` path matching so 3D models
- * stored under `/avatars/*.glb` always select the 3D renderer.
- */
-export function classifyAvatarUrl(url) {
-  if (!url || typeof url !== 'string') return 'none';
-  const trimmed = url.trim();
-  if (!trimmed) return 'none';
-  if (/\.glb(?:[?#]|$)/i.test(trimmed)) return 'glb';
-  if (_IMAGE_EXT_RE.test(trimmed) || trimmed.includes('/avatars/')) return 'image';
-  return 'none';
 }
 
 /**

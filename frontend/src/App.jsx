@@ -6,16 +6,18 @@ import { clearPendingPayment } from './utils/paymentSession.js';
 import { X } from 'lucide-react';
 import Sidebar from './components/Sidebar.jsx';
 import ChatArea from './components/ChatArea.jsx';
-import SettingsPanel from './components/SettingsPanel.jsx';
 import StatusBar from './components/StatusBar.jsx';
 import ErrorBoundary from './components/ErrorBoundary.jsx';
-import AgentPanel from './components/AgentPanel.jsx';
-import ResearchPanel from './components/ResearchPanel.jsx';
-import SkillsPanel from './components/SkillsPanel.jsx';
-import BrowserView from './components/BrowserView.jsx';
 import LoginPage from './components/LoginPage.jsx';
-import PaymentModal from './components/PaymentModal.jsx';
-import CreateCharacterModal from './components/CreateCharacterModal.jsx';
+import LazyLoadBoundary, { makeRetryableLazy } from './components/LazyLoadBoundary.jsx';
+
+const SettingsPanel = makeRetryableLazy(() => import('./components/SettingsPanel.jsx'));
+const AgentPanel = makeRetryableLazy(() => import('./components/AgentPanel.jsx'));
+const ResearchPanel = makeRetryableLazy(() => import('./components/ResearchPanel.jsx'));
+const SkillsPanel = makeRetryableLazy(() => import('./components/SkillsPanel.jsx'));
+const BrowserView = makeRetryableLazy(() => import('./components/BrowserView.jsx'));
+const PaymentModal = makeRetryableLazy(() => import('./components/PaymentModal.jsx'));
+const CreateCharacterModal = makeRetryableLazy(() => import('./components/CreateCharacterModal.jsx'));
 
 export default function App() {
   const launchRef = useRef(null);
@@ -38,6 +40,8 @@ export default function App() {
   const [showSettings, setShowSettings] = useState(false);
   const [settingsInitialSection, setSettingsInitialSection] = useState(null);
   const [showAgents, setShowAgents] = useState(false);
+  const [hasOpenedAgents, setHasOpenedAgents] = useState(false);
+  const [agentsOpenSeq, setAgentsOpenSeq] = useState(0);
   const [agentsRunning, setAgentsRunning] = useState(false);
   const [showResearch, setShowResearch] = useState(false);
   const [showSkills, setShowSkills] = useState(false);
@@ -88,6 +92,8 @@ export default function App() {
     setShowSettings(false);
     setSettingsInitialSection(null);
     setShowAgents(false);
+    setHasOpenedAgents(false);
+    setAgentsOpenSeq(0);
     setAgentsRunning(false);
     setShowResearch(false);
     setShowSkills(false);
@@ -121,6 +127,10 @@ export default function App() {
   }, []);
 
   useEffect(() => {
+    setHasOpenedAgents(false);
+    setAgentsOpenSeq(0);
+    setAgentsRunning(false);
+    setShowAgents(false);
     if (user) fetchCharacters();
     else {
       setCharacters([]);
@@ -153,6 +163,13 @@ export default function App() {
     closeAllPanels();
     setSettingsInitialSection('health');
     setShowSettings(true);
+  }, [closeAllPanels]);
+
+  const openAgents = useCallback(() => {
+    closeAllPanels();
+    setHasOpenedAgents(true);
+    setAgentsOpenSeq((seq) => seq + 1);
+    setShowAgents(true);
   }, [closeAllPanels]);
 
   const handleStageModeChange = useCallback((enabled) => {
@@ -280,7 +297,7 @@ export default function App() {
             onToggleSidebar={() => setSidebarOpen((prev) => !prev)}
             onOpenSettings={openSettings}
             onOpenSystemHealth={openSystemHealth}
-            onOpenAgents={() => { closeAllPanels(); setShowAgents(true); }}
+            onOpenAgents={openAgents}
             agentsRunning={agentsRunning && !showAgents}
             onOpenResearch={() => { closeAllPanels(); setShowResearch(true); }}
             onOpenSkills={() => { closeAllPanels(); setShowSkills(true); }}
@@ -340,32 +357,95 @@ export default function App() {
       </div>
 
       {showSettings && (
-        <SettingsPanel
-          character={selectedCharacter}
-          health={health}
-          healthSnapshot={healthSnapshot}
-          isRefreshingHealth={isRefreshingHealth}
-          onRefreshHealth={refreshHealth}
-          initialSection={settingsInitialSection}
+        <LazyLoadBoundary
+          label="Settings"
+          variant="drawer"
           onClose={closeSettings}
-          onUpdateCharacter={handleUpdateCharacter}
-        />
+          resetKey={selectedCharacterId}
+          onRetry={SettingsPanel.reset}
+        >
+          <SettingsPanel
+            character={selectedCharacter}
+            health={health}
+            healthSnapshot={healthSnapshot}
+            isRefreshingHealth={isRefreshingHealth}
+            onRefreshHealth={refreshHealth}
+            initialSection={settingsInitialSection}
+            onClose={closeSettings}
+            onUpdateCharacter={handleUpdateCharacter}
+          />
+        </LazyLoadBoundary>
       )}
-      <AgentPanel
-        key={user?.id}
-        isOpen={showAgents}
-        onClose={closeAgents}
-        onRunningChange={setAgentsRunning}
-      />
-      {showResearch && <ResearchPanel onClose={closeResearch} />}
-      {showSkills && <SkillsPanel isOpen={showSkills} onClose={closeSkills} />}
-      {showBrowser && <BrowserView isOpen={showBrowser} onClose={closeBrowser} />}
-      {showPayment && <PaymentModal key={user?.id} onClose={closePayment} userId={user?.id} />}
+      {hasOpenedAgents && (
+        <LazyLoadBoundary
+          label="Agent Orchestrator"
+          variant="drawer"
+          visible={showAgents}
+          onClose={closeAgents}
+          resetKey={`${user?.id ?? 'anon'}:${agentsOpenSeq}`}
+          onRetry={AgentPanel.reset}
+        >
+          <AgentPanel
+            key={user?.id}
+            isOpen={showAgents}
+            onClose={closeAgents}
+            onRunningChange={setAgentsRunning}
+          />
+        </LazyLoadBoundary>
+      )}
+      {showResearch && (
+        <LazyLoadBoundary
+          label="Deep Research"
+          variant="drawer"
+          onClose={closeResearch}
+          onRetry={ResearchPanel.reset}
+        >
+          <ResearchPanel onClose={closeResearch} />
+        </LazyLoadBoundary>
+      )}
+      {showSkills && (
+        <LazyLoadBoundary
+          label="Skills"
+          variant="drawer"
+          onClose={closeSkills}
+          onRetry={SkillsPanel.reset}
+        >
+          <SkillsPanel isOpen={showSkills} onClose={closeSkills} />
+        </LazyLoadBoundary>
+      )}
+      {showBrowser && (
+        <LazyLoadBoundary
+          label="Browser Control"
+          variant="drawer"
+          onClose={closeBrowser}
+          onRetry={BrowserView.reset}
+        >
+          <BrowserView isOpen={showBrowser} onClose={closeBrowser} />
+        </LazyLoadBoundary>
+      )}
+      {showPayment && (
+        <LazyLoadBoundary
+          label="Credits & Payments"
+          variant="modal"
+          onClose={closePayment}
+          resetKey={user?.id}
+          onRetry={PaymentModal.reset}
+        >
+          <PaymentModal key={user?.id} onClose={closePayment} userId={user?.id} />
+        </LazyLoadBoundary>
+      )}
       {showCreateModal && (
-        <CreateCharacterModal
+        <LazyLoadBoundary
+          label="Create Character"
+          variant="modal"
           onClose={closeCreateModal}
-          onCreate={handleConfirmCreateCharacter}
-        />
+          onRetry={CreateCharacterModal.reset}
+        >
+          <CreateCharacterModal
+            onClose={closeCreateModal}
+            onCreate={handleConfirmCreateCharacter}
+          />
+        </LazyLoadBoundary>
       )}
     </ErrorBoundary>
   );
