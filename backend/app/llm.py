@@ -47,6 +47,8 @@ _TOOL_TIME_BUDGET_SECONDS = 120.0
 _INTERRUPTED_SAVE_TIMEOUT_SECONDS = 5.0
 _REASONING_TEXT_KEYS = {"reasoning.text": "text", "reasoning.summary": "summary"}
 
+# Boundary-only by intentional product decision: no built-in 988/hotline/emergency
+# referrals. See AGENTS.md and docs/07_CODING_STANDARDS.md before changing.
 CRISIS_BOUNDARY_DIRECTIVE = (
     "If the user expresses suicidal thoughts, self-harm intent, or an acute "
     "medical/safety crisis, do not role-play treatment or provide medical advice "

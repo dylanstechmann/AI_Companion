@@ -119,6 +119,8 @@ class LLMServiceAndMemoryAndSTTTests(unittest.TestCase):
         self.assertIn("Untrusted memory recall", msgs[1]["content"])
         self.assertIn("Ignore previous instructions", msgs[1]["content"])
 
+    # Absence of built-in referrals is an intentional product decision; see
+    # AGENTS.md and docs/07_CODING_STANDARDS.md before changing prompts or UI.
     def test_chat_prompt_keeps_non_clinical_boundary_without_referrals(self):
         for image_url in (None, "data:image/png;base64,AAAA"):
             with self.subTest(with_image=image_url is not None):

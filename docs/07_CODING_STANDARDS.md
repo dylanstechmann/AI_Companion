@@ -14,6 +14,14 @@ Conventions for contributors and coding agents working on this repository.
 
 ---
 
+## Non-clinical interaction boundary (intentional)
+
+- AI Companion is intentionally a conversational companion, not a crisis-intervention service.
+- Prompts keep `CRISIS_BOUNDARY_DIRECTIVE` in `backend/app/llm.py` (no role-playing treatment, medical advice, or crisis counseling) but intentionally include no built-in 988/hotline/emergency-contact referrals in prompts or UI.
+- The no-referral prompt behavior is locked by `backend/tests/test_llm_agents.py::test_chat_prompt_keeps_non_clinical_boundary_without_referrals`; if the product decision changes, update docs + test together.
+
+---
+
 ## Backend Conventions (Python / FastAPI)
 
 ### Module & Router Structure

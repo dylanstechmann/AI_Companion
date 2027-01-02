@@ -8,7 +8,7 @@ Open this repo only when the user named it. It is a self-hosted voice/memory com
 - Claim features or endpoints exist without reading the corresponding module first.
 - Widen the code-execution sandbox or bind services off localhost.
 - Add medical, dosing, or crisis-counseling behavior, including role-playing treatment.
-- Add built-in hotline or emergency-contact referrals to the app's prompts or UI.
+- Add built-in hotline or emergency-contact referrals to the app's prompts or UI. Intentional product decision: AI Companion is a conversational companion, not a crisis-intervention service; it keeps the no-medical-advice/crisis-counseling boundary without 988/hotline/emergency-referral boilerplate. Do not restore referrals without an explicit owner request.
 
 ## First commands
 
