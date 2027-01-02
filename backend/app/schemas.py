@@ -509,6 +509,10 @@ class HealthResponse(BaseModel):
     chromadb_status: Literal["ok", "degraded", "busy", "error", "uninitialised"] = Field(
         description="Chroma recall status. 'degraded' and 'busy' return HTTP 200; 'error' returns HTTP 503.",
     )
+    memory_recall_available: bool = Field(
+        default=True,
+        description="True when ChromaDB semantic memory recall is operational ('ok' or 'busy').",
+    )
 
 
 class ConfigResponse(BaseModel):

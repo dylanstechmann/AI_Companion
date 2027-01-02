@@ -1932,6 +1932,250 @@ class CoreRoutesAndStorageTests(AppRouteTestCase):
         self.assertNotIn("not charged", res.text)
         self.assertLess(asyncio.run(database.get_user_credits(uid)), after_disconnect)
 
+    def test_health_no_store_headers_and_memory_recall_truth_table(self):
+        # 1) Truth table across all 5 chromadb_status values (plus unexpected string clamped to error).
+        cases = (
+            ("ok", 200, "ok", "ok", True),
+            ("busy", 200, "ok", "busy", True),
+            ("degraded", 200, "ok", "degraded", False),
+            ("uninitialised", 200, "ok", "uninitialised", False),
+            ("error", 503, "error", "error", False),
+            ("unexpected_garbage", 503, "error", "error", False),
+        )
+        for probe_value, expected_http, expected_status, expected_chroma, expected_recall in cases:
+            with self.subTest(probe_value=probe_value):
+                fake_mm = Mock(astatus=AsyncMock(return_value=probe_value))
+                with patch.object(self.main, "memory_manager", fake_mm):
+                    res = self.client.get("/api/health")
+                self.assertEqual(res.status_code, expected_http)
+                self.assertEqual(res.headers.get("cache-control"), "no-store")
+                body = res.json()
+                self.assertEqual(body["status"], expected_status)
+                self.assertEqual(body["database_status"], "ok")
+                self.assertEqual(body["chromadb_status"], expected_chroma)
+                self.assertIs(body["memory_recall_available"], expected_recall)
+
+        # 2) Uninitialised when memory_manager is None returns 200 with no-store and recall False.
+        with patch.object(self.main, "memory_manager", None):
+            uninit_res = self.client.get("/api/health")
+        self.assertEqual(uninit_res.status_code, 200)
+        self.assertEqual(uninit_res.headers.get("cache-control"), "no-store")
+        uninit_body = uninit_res.json()
+        self.assertEqual(uninit_body["status"], "ok")
+        self.assertEqual(uninit_body["database_status"], "ok")
+        self.assertEqual(uninit_body["chromadb_status"], "uninitialised")
+        self.assertIs(uninit_body["memory_recall_available"], False)
+
+        # 3) DB failure returns 503 with Cache-Control: no-store and does not leak exception details.
+        fake_ok_mm = Mock(astatus=AsyncMock(return_value="ok"))
+        with patch.object(self.main, "memory_manager", fake_ok_mm), \
+             patch.object(database, "check_db_health", AsyncMock(side_effect=RuntimeError("secret-db-path"))):
+            db_err_res = self.client.get("/api/health")
+        self.assertEqual(db_err_res.status_code, 503)
+        self.assertEqual(db_err_res.headers.get("cache-control"), "no-store")
+        self.assertNotIn("secret-db-path", db_err_res.text)
+        db_err_body = db_err_res.json()
+        self.assertEqual(db_err_body["status"], "error")
+        self.assertEqual(db_err_body["database_status"], "error")
+        self.assertEqual(db_err_body["chromadb_status"], "ok")
+        self.assertIs(db_err_body["memory_recall_available"], True)
+
+        with patch.object(self.main, "memory_manager", None), \
+             patch.object(database, "check_db_health", AsyncMock(side_effect=TimeoutError("db hung"))):
+            db_timeout_res = self.client.get("/api/health")
+        self.assertEqual(db_timeout_res.status_code, 503)
+        self.assertEqual(db_timeout_res.headers.get("cache-control"), "no-store")
+        self.assertEqual(db_timeout_res.json()["database_status"], "error")
+        self.assertEqual(db_timeout_res.json()["chromadb_status"], "uninitialised")
+        self.assertIs(db_timeout_res.json()["memory_recall_available"], False)
+
+        # 4) OpenAPI schema preserves HealthResponse with additive memory_recall_available.
+        openapi = self.client.get("/openapi.json").json()
+        health_200 = openapi["paths"]["/api/health"]["get"]["responses"]["200"]["content"][
+            "application/json"
+        ]["schema"]
+        self.assertEqual(health_200["$ref"], "#/components/schemas/HealthResponse")
+        health_props = openapi["components"]["schemas"]["HealthResponse"]["properties"]
+        self.assertEqual(health_props["memory_recall_available"]["type"], "boolean")
+        self.assertIs(health_props["memory_recall_available"]["default"], True)
+
+    def test_health_probes_run_in_parallel(self):
+        from app.routers import system
+
+        async def _verify_parallel() -> None:
+            db_started = asyncio.Event()
+            chroma_started = asyncio.Event()
+
+            async def _db_probe() -> bool:
+                db_started.set()
+                await asyncio.wait_for(chroma_started.wait(), timeout=1.0)
+                return True
+
+            async def _chroma_probe() -> str:
+                chroma_started.set()
+                await asyncio.wait_for(db_started.wait(), timeout=1.0)
+                return "ok"
+
+            fake_mm = Mock(astatus=_chroma_probe)
+            req = types.SimpleNamespace(app=self.main.app)
+            with patch.object(self.main, "memory_manager", fake_mm), \
+                 patch.object(database, "check_db_health", _db_probe):
+                res = await system.health_check(req)
+
+            self.assertTrue(db_started.is_set())
+            self.assertTrue(chroma_started.is_set())
+            self.assertEqual(res.status_code, 200)
+            self.assertEqual(res.headers.get("cache-control"), "no-store")
+            payload = json.loads(res.body)
+            self.assertEqual(payload["status"], "ok")
+            self.assertEqual(payload["database_status"], "ok")
+            self.assertEqual(payload["chromadb_status"], "ok")
+            self.assertIs(payload["memory_recall_available"], True)
+            self.assertEqual(system._inflight_health_probes, {})
+
+        asyncio.run(_verify_parallel())
+
+    def test_health_single_flight_coalescing_and_shielded_cancellation(self):
+        from app.routers import system
+
+        async def _verify_coalescing_and_shield() -> None:
+            req = types.SimpleNamespace(app=self.main.app)
+
+            # Part A: 5 concurrent callers share 1 in-flight probe; next call probes fresh (no stale cache).
+            db_entered = asyncio.Event()
+            chroma_entered = asyncio.Event()
+            release_batch = asyncio.Event()
+            db_calls = 0
+            chroma_calls = 0
+
+            async def _gated_db() -> bool:
+                nonlocal db_calls
+                db_calls += 1
+                if db_calls == 1:
+                    db_entered.set()
+                    await release_batch.wait()
+                return True
+
+            async def _gated_chroma() -> str:
+                nonlocal chroma_calls
+                chroma_calls += 1
+                if chroma_calls == 1:
+                    chroma_entered.set()
+                    await release_batch.wait()
+                    return "ok"
+                return "degraded"
+
+            fake_mm = Mock(astatus=_gated_chroma)
+            with patch.object(self.main, "memory_manager", fake_mm), \
+                 patch.object(database, "check_db_health", _gated_db):
+                tasks = [asyncio.create_task(system.health_check(req)) for _ in range(5)]
+                await asyncio.wait_for(
+                    asyncio.gather(db_entered.wait(), chroma_entered.wait()),
+                    timeout=1.0,
+                )
+                await asyncio.sleep(0)
+                self.assertEqual(db_calls, 1)
+                self.assertEqual(chroma_calls, 1)
+                self.assertEqual(len(system._inflight_health_probes), 1)
+
+                release_batch.set()
+                responses = await asyncio.wait_for(asyncio.gather(*tasks), timeout=1.0)
+
+                self.assertEqual(len(responses), 5)
+                for res in responses:
+                    self.assertEqual(res.status_code, 200)
+                    self.assertEqual(res.headers.get("cache-control"), "no-store")
+                    body = json.loads(res.body)
+                    self.assertEqual(body["chromadb_status"], "ok")
+                    self.assertIs(body["memory_recall_available"], True)
+                self.assertEqual(system._inflight_health_probes, {})
+
+                # Sequential call after completion must execute a fresh live probe (zero TTL caching).
+                follow_up = await system.health_check(req)
+                self.assertEqual(db_calls, 2)
+                self.assertEqual(chroma_calls, 2)
+                self.assertEqual(follow_up.status_code, 200)
+                self.assertEqual(follow_up.headers.get("cache-control"), "no-store")
+                follow_body = json.loads(follow_up.body)
+                self.assertEqual(follow_body["chromadb_status"], "degraded")
+                self.assertIs(follow_body["memory_recall_available"], False)
+                self.assertEqual(system._inflight_health_probes, {})
+
+            # Part B: Cancelling one coalesced caller must NOT cancel the shared probe for peers.
+            shield_entered = asyncio.Event()
+            release_shield = asyncio.Event()
+            shield_db_calls = 0
+            shield_chroma_calls = 0
+
+            async def _shield_db() -> bool:
+                nonlocal shield_db_calls
+                shield_db_calls += 1
+                shield_entered.set()
+                await release_shield.wait()
+                return True
+
+            async def _shield_chroma() -> str:
+                nonlocal shield_chroma_calls
+                shield_chroma_calls += 1
+                await release_shield.wait()
+                return "busy"
+
+            shield_mm = Mock(astatus=_shield_chroma)
+            with patch.object(self.main, "memory_manager", shield_mm), \
+                 patch.object(database, "check_db_health", _shield_db):
+                caller_1 = asyncio.create_task(system.health_check(req))
+                caller_2 = asyncio.create_task(system.health_check(req))
+                await asyncio.wait_for(shield_entered.wait(), timeout=1.0)
+                await asyncio.sleep(0)
+
+                caller_1.cancel()
+                with self.assertRaises(asyncio.CancelledError):
+                    await caller_1
+
+                release_shield.set()
+                res_2 = await asyncio.wait_for(caller_2, timeout=1.0)
+
+                self.assertEqual(shield_db_calls, 1)
+                self.assertEqual(shield_chroma_calls, 1)
+                self.assertEqual(res_2.status_code, 200)
+                self.assertEqual(res_2.headers.get("cache-control"), "no-store")
+                body_2 = json.loads(res_2.body)
+                self.assertEqual(body_2["status"], "ok")
+                self.assertEqual(body_2["database_status"], "ok")
+                self.assertEqual(body_2["chromadb_status"], "busy")
+                self.assertIs(body_2["memory_recall_available"], True)
+                self.assertEqual(system._inflight_health_probes, {})
+
+            # Part C: Solo caller cancellation still cleans up the background shielded task cleanly.
+            solo_entered = asyncio.Event()
+            release_solo = asyncio.Event()
+
+            async def _solo_db() -> bool:
+                solo_entered.set()
+                await release_solo.wait()
+                return True
+
+            async def _solo_chroma() -> str:
+                await release_solo.wait()
+                return "ok"
+
+            solo_mm = Mock(astatus=_solo_chroma)
+            with patch.object(self.main, "memory_manager", solo_mm), \
+                 patch.object(database, "check_db_health", _solo_db):
+                solo_caller = asyncio.create_task(system.health_check(req))
+                await asyncio.wait_for(solo_entered.wait(), timeout=1.0)
+                solo_caller.cancel()
+                with self.assertRaises(asyncio.CancelledError):
+                    await solo_caller
+
+                pending = list(system._inflight_health_probes.values())
+                self.assertEqual(len(pending), 1)
+                release_solo.set()
+                await asyncio.wait_for(asyncio.gather(*pending), timeout=1.0)
+                self.assertEqual(system._inflight_health_probes, {})
+
+        asyncio.run(_verify_coalescing_and_shield())
+
 
 if __name__ == "__main__":
     unittest.main()

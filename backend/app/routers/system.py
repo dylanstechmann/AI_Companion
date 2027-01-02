@@ -20,6 +20,8 @@ router = APIRouter(tags=["System"])
 
 _HEALTH_PROBE_TIMEOUT_SECONDS = 3.0
 _VALID_CHROMA_STATUSES = frozenset({"ok", "degraded", "busy", "error", "uninitialised"})
+_RECALL_AVAILABLE_CHROMA_STATUSES = frozenset({"ok", "busy"})
+_inflight_health_probes: dict[tuple[int, int], asyncio.Task[tuple[bool, str, bool]]] = {}
 
 
 @lru_cache(maxsize=1)
@@ -36,6 +38,22 @@ def _detect_gpu_available() -> bool:
             return ctranslate2.get_cuda_device_count() > 0
         except ImportError:
             return False
+
+
+async def _probe_db() -> bool:
+    try:
+        return bool(
+            await asyncio.wait_for(
+                database.check_db_health(),
+                timeout=_HEALTH_PROBE_TIMEOUT_SECONDS,
+            )
+        )
+    except (asyncio.TimeoutError, TimeoutError):
+        logger.warning("SQLite health probe timed out.")
+        return False
+    except Exception:
+        logger.warning("SQLite health probe failed.", exc_info=True)
+        return False
 
 
 async def _probe_chroma(memory_manager: object) -> str:
@@ -75,53 +93,85 @@ async def _probe_chroma(memory_manager: object) -> str:
     return raw_status
 
 
-@router.get("/api/health", response_model=HealthResponse)
-async def health_check(request: Request) -> HealthResponse | JSONResponse:
-    """Probe SQLite and ChromaDB health and report runtime mode."""
-    settings = config.get_settings()
-    gpu_available = _detect_gpu_available()
-    try:
-        db_ok = await asyncio.wait_for(
-            database.check_db_health(),
-            timeout=_HEALTH_PROBE_TIMEOUT_SECONDS,
-        )
-    except (asyncio.TimeoutError, TimeoutError):
-        logger.warning("SQLite health probe timed out.")
-        db_ok = False
-    except Exception:
-        logger.warning("SQLite health probe failed.", exc_info=True)
-        db_ok = False
+async def _probe_dependencies(app: object) -> tuple[bool, str, bool]:
+    mm = state.get_memory_manager(app)
+    db_ok, chroma_status = await asyncio.gather(_probe_db(), _probe_chroma(mm))
+    return db_ok, chroma_status, mm is not None
 
-    mm = state.get_memory_manager(request.app)
-    chroma_status = await _probe_chroma(mm)
+
+async def _run_health_probe(app: object) -> tuple[bool, str, bool]:
+    """Coalesce concurrent in-flight health probes per (app, running loop)."""
+    loop = asyncio.get_running_loop()
+    key = (id(app), id(loop))
+
+    stale_keys = [
+        k
+        for k, existing_task in _inflight_health_probes.items()
+        if existing_task.done() or existing_task.get_loop().is_closed()
+    ]
+    for stale_key in stale_keys:
+        _inflight_health_probes.pop(stale_key, None)
+
+    task = _inflight_health_probes.get(key)
+    if task is None or task.done() or task.get_loop() is not loop:
+        async def _execute_and_clear() -> tuple[bool, str, bool]:
+            current = asyncio.current_task()
+            try:
+                return await _probe_dependencies(app)
+            finally:
+                if _inflight_health_probes.get(key) is current:
+                    _inflight_health_probes.pop(key, None)
+
+        task = loop.create_task(_execute_and_clear())
+        _inflight_health_probes[key] = task
+
+        def _cleanup(done_task: asyncio.Task[tuple[bool, str, bool]]) -> None:
+            if _inflight_health_probes.get(key) is done_task:
+                _inflight_health_probes.pop(key, None)
+            if not done_task.cancelled():
+                exc = done_task.exception()
+                if exc is not None:
+                    logger.warning("Background health probe task failed.", exc_info=exc)
+
+        task.add_done_callback(_cleanup)
+
+    return await asyncio.shield(task)
+
+
+@router.get("/api/health", response_model=HealthResponse)
+async def health_check(request: Request) -> JSONResponse:
+    """Probe SQLite and ChromaDB health and report runtime mode."""
+    gpu_available = _detect_gpu_available()
+    db_ok, chroma_status, has_memory_manager = await _run_health_probe(request.app)
+
     database_status = "ok" if db_ok else "error"
     # Lock contention and a false heartbeat degrade recall, but do not make the
     # whole API unready. Only a real Chroma probe error fails health.
-    chroma_unhealthy = mm is not None and chroma_status == "error"
+    chroma_unhealthy = has_memory_manager and chroma_status == "error"
+    memory_recall_available = chroma_status in _RECALL_AVAILABLE_CHROMA_STATUSES
     stt_mode = state.get_stt_mode(request.app)
+    is_unhealthy = not db_ok or chroma_unhealthy
 
-    if not db_ok or chroma_unhealthy:
+    if is_unhealthy:
         logger.warning(
             "Health check returning 503 | database_status=%s chromadb_status=%s stt_mode=%s",
             database_status,
             chroma_status,
             stt_mode,
         )
-        payload = HealthResponse(
-            status="error",
-            database_status=database_status,
-            gpu_available=gpu_available,
-            stt_mode=stt_mode,
-            chromadb_status=chroma_status,
-        )
-        return JSONResponse(status_code=503, content=payload.model_dump())
 
-    return HealthResponse(
-        status="ok",
+    payload = HealthResponse(
+        status="error" if is_unhealthy else "ok",
         database_status=database_status,
         gpu_available=gpu_available,
         stt_mode=stt_mode,
         chromadb_status=chroma_status,
+        memory_recall_available=memory_recall_available,
+    )
+    return JSONResponse(
+        status_code=503 if is_unhealthy else 200,
+        content=payload.model_dump(),
+        headers={"Cache-Control": "no-store"},
     )
 
 
