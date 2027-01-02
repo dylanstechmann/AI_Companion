@@ -528,9 +528,54 @@ class AuthRouteTests(AppRouteTestCase):
             # Spray 20 single-hit IPs past _MAX_REGISTRY_KEYS -> hot attacker bucket must NOT be evicted
             for i in range(20):
                 rl.check("login", f"spray-{i}", 3, 60, "login")
+            self.assertLessEqual(len(rl._buckets["login"]), 8)
             with self.assertRaises(Exception) as ctx:
                 rl.check("login", "hot-attacker", 3, 60, "login")
             self.assertEqual(getattr(ctx.exception, "status_code", None), 429)
+
+    def test_sliding_window_rate_limiter_stale_prune_preserves_active_and_cap_one(self):
+        from app import rate_limit
+
+        rl = rate_limit.SlidingWindowRateLimiter()
+        now = 1000.0
+        with patch.object(rate_limit.SlidingWindowRateLimiter, "_MAX_REGISTRY_KEYS", 6), \
+             patch("app.rate_limit.time.monotonic", side_effect=lambda: now):
+            # Seed 2 stale entries and 4 active entries (= cap 6).
+            rl._buckets["login"] = {
+                "stale-1": [now - 120.0],
+                "stale-2": [now - 90.0],
+                "active-1": [now - 10.0],
+                "active-2": [now - 8.0],
+                "active-3": [now - 5.0],
+                "active-4": [now - 2.0],
+            }
+            # Adding one new key should remove only stale keys and keep ALL 4 active keys.
+            rl.check("login", "new-key", 5, 60, "login")
+            for active_key in ("active-1", "active-2", "active-3", "active-4", "new-key"):
+                self.assertIn(active_key, rl._buckets["login"])
+            self.assertNotIn("stale-1", rl._buckets["login"])
+            self.assertNotIn("stale-2", rl._buckets["login"])
+
+            # Fill to exact cap (6 active keys); existing key hitting again must NOT evict itself.
+            rl.check("login", "active-5", 2, 60, "login")
+            self.assertEqual(len(rl._buckets["login"]), 6)
+            rl.check("login", "active-5", 2, 60, "login")
+            self.assertEqual(len(rl._buckets["login"]), 6)
+            with self.assertRaises(Exception) as ctx:
+                rl.check("login", "active-5", 2, 60, "login")
+            self.assertEqual(getattr(ctx.exception, "status_code", None), 429)
+
+        # _MAX_REGISTRY_KEYS == 1 keeps existing key until 429 and caps new keys at size 1.
+        rl_one = rate_limit.SlidingWindowRateLimiter()
+        with patch.object(rate_limit.SlidingWindowRateLimiter, "_MAX_REGISTRY_KEYS", 1):
+            rl_one.check("login", "solo", 2, 60, "login")
+            rl_one.check("login", "solo", 2, 60, "login")
+            with self.assertRaises(Exception) as ctx_one:
+                rl_one.check("login", "solo", 2, 60, "login")
+            self.assertEqual(getattr(ctx_one.exception, "status_code", None), 429)
+            rl_one.check("login", "other", 2, 60, "login")
+            self.assertLessEqual(len(rl_one._buckets["login"]), 1)
+            self.assertIn("other", rl_one._buckets["login"])
 
 
 if __name__ == "__main__":

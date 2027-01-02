@@ -42,6 +42,12 @@ def _scrubbed_env(sandbox_dir: Path) -> dict[str, str]:
         "HOME": str(sandbox_dir),
         "TMPDIR": str(sandbox_dir),
         "LANG": "C.UTF-8",
+        # Bound native thread pools and the Node heap alongside the per-language
+        # address-space limits applied in the child preexec hook.
+        "OPENBLAS_NUM_THREADS": "1",
+        "OMP_NUM_THREADS": "1",
+        "MKL_NUM_THREADS": "1",
+        "NODE_OPTIONS": "--max-old-space-size=128",
     }
     if os.name == "nt":
         for key in ("SYSTEMROOT", "WINDIR", "COMSPEC", "PATHEXT", "OS"):
@@ -53,7 +59,7 @@ def _scrubbed_env(sandbox_dir: Path) -> dict[str, str]:
     return env
 
 
-def _make_preexec_limits(timeout: int):
+def _make_preexec_limits(timeout: int, language: str = "python"):
     """Build a POSIX preexec_fn applying process-group isolation and rlimits."""
     if os.name != "posix":
         return None
@@ -62,15 +68,28 @@ def _make_preexec_limits(timeout: int):
     except ImportError:
         return None
 
+    settings = config.get_settings()
     cpu_limit = max(2, int(timeout) + 2)
     fsize_limit = 10 * 1024 * 1024  # 10 MiB max file write
+    memory_limit = settings.SANDBOX_MAX_MEMORY_BYTES
+    javascript_memory_limit = settings.SANDBOX_MAX_JAVASCRIPT_MEMORY_BYTES
+    open_file_limit = settings.SANDBOX_MAX_OPEN_FILES
+
+    def _set_clamped(kind: int, desired: int) -> None:
+        with suppress(ValueError, OSError):
+            _soft, hard = resource.getrlimit(kind)
+            effective = min(desired, hard) if hard != resource.RLIM_INFINITY else desired
+            resource.setrlimit(kind, (effective, effective))
 
     def _apply() -> None:
         os.setsid()
-        with suppress(ValueError, OSError):
-            resource.setrlimit(resource.RLIMIT_CPU, (cpu_limit, cpu_limit))
-        with suppress(ValueError, OSError):
-            resource.setrlimit(resource.RLIMIT_FSIZE, (fsize_limit, fsize_limit))
+        _set_clamped(resource.RLIMIT_CPU, cpu_limit)
+        _set_clamped(resource.RLIMIT_FSIZE, fsize_limit)
+        # V8 reserves large virtual regions for its pointer-compression cage,
+        # so JavaScript has a separate, higher but still finite AS budget.
+        address_space_limit = javascript_memory_limit if language == "javascript" else memory_limit
+        _set_clamped(resource.RLIMIT_AS, address_space_limit)
+        _set_clamped(resource.RLIMIT_NOFILE, open_file_limit)
 
     return _apply
 
@@ -210,7 +229,7 @@ class CodeSandbox:
                 Path(script_path).write_text(code, encoding="utf-8")
 
                 t0 = time.perf_counter()
-                preexec = _make_preexec_limits(timeout)
+                preexec = _make_preexec_limits(timeout, language)
                 spawn_kwargs: dict = dict(
                     stdout=asyncio.subprocess.PIPE,
                     stderr=asyncio.subprocess.PIPE,
@@ -340,7 +359,7 @@ class CodeSandbox:
                 Path(script_path).write_text(code, encoding="utf-8")
 
                 t0 = time.perf_counter()
-                preexec = _make_preexec_limits(timeout)
+                preexec = _make_preexec_limits(timeout, language)
                 spawn_kwargs: dict = dict(
                     stdout=asyncio.subprocess.PIPE,
                     stderr=asyncio.subprocess.PIPE,

@@ -79,9 +79,17 @@ class BrowserService:
         self._nav_bytes_used: int = 0
         self._nav_requests_used: int = 0
         self._nav_deadline: float = 0.0
+        self._ws_deadline_timers: set[asyncio.TimerHandle] = set()
+        self._ws_close_tasks: set[asyncio.Task[Any]] = set()
         self._reset_navigation_budget()
 
+    def _cancel_ws_timers(self) -> None:
+        for handle in list(self._ws_deadline_timers):
+            handle.cancel()
+        self._ws_deadline_timers.clear()
+
     def _reset_navigation_budget(self) -> None:
+        self._cancel_ws_timers()
         self._nav_budget_generation += 1
         self._nav_bytes_used = 0
         self._nav_requests_used = 0
@@ -106,6 +114,12 @@ class BrowserService:
             return False
         self._nav_bytes_used += amount
         return True
+
+    def _consume_navigation_bytes_clamped(self, generation: int, amount: int) -> None:
+        """Record bytes already downloaded even when they exceed the navigation cap."""
+        if generation != self._nav_budget_generation or amount <= 0:
+            return
+        self._nav_bytes_used = min(_MAX_NAVIGATION_BYTES, self._nav_bytes_used + amount)
 
     def _release_navigation_bytes(self, generation: int, amount: int) -> None:
         if generation != self._nav_budget_generation:
@@ -274,6 +288,12 @@ class BrowserService:
             fetch_url: Optional[str] = None
             method = getattr(route.request, "method", "GET") or "GET"
             for hop in range(_MAX_REDIRECT_HOPS + 1):
+                if hop > 0 and not self._reserve_navigation_request(budget_generation):
+                    logger.warning(
+                        "Browser route aborted: navigation request budget exhausted on redirect hop."
+                    )
+                    await self._safe_abort(route)
+                    return
                 remaining_seconds = self._navigation_remaining_seconds(budget_generation)
                 if remaining_seconds is None:
                     logger.warning("Browser route aborted: navigation budget expired or reset.")
@@ -417,55 +437,72 @@ class BrowserService:
                 body_fn = getattr(response, "body", None)
                 if inspect.iscoroutinefunction(body_fn):
                     if content_length_value is not None:
-                        reserve_amount = content_length_value
-                    else:
-                        remaining_bytes = _MAX_NAVIGATION_BYTES - self._nav_bytes_used
-                        if remaining_bytes <= 0:
+                        if not self._reserve_navigation_bytes(budget_generation, content_length_value):
                             logger.warning(
                                 "Browser route aborted: navigation byte budget exhausted."
                             )
                             await self._safe_abort(route)
                             return
-                        reserve_amount = min(_MAX_ROUTE_RESPONSE_BYTES, remaining_bytes)
-                    if not self._reserve_navigation_bytes(budget_generation, reserve_amount):
+                        nav_reserved_bytes = content_length_value
+                    else:
+                        # Unknown-length (e.g. chunked) responses are checked against remaining
+                        # budget before reading, without pessimistically locking 15 MB per
+                        # concurrent subresource.
+                        if (
+                            budget_generation != self._nav_budget_generation
+                            or self._nav_bytes_used >= _MAX_NAVIGATION_BYTES
+                        ):
+                            logger.warning(
+                                "Browser route aborted: navigation byte budget exhausted."
+                            )
+                            await self._safe_abort(route)
+                            return
+                        nav_reserved_bytes = 0
+
+                    remaining_seconds = self._navigation_remaining_seconds(budget_generation)
+                    if remaining_seconds is None:
+                        logger.warning("Browser route aborted: navigation budget expired before body read.")
+                        await self._safe_abort(route)
+                        return
+                    try:
+                        body = await asyncio.wait_for(body_fn(), timeout=remaining_seconds)
+                    except (asyncio.TimeoutError, TimeoutError):
                         logger.warning(
-                            "Browser route aborted: navigation byte budget exhausted."
+                            "Browser route aborted: response body read timed out | remaining=%.1fs",
+                            remaining_seconds,
                         )
                         await self._safe_abort(route)
                         return
-                    nav_reserved_bytes = reserve_amount
-                    body = await body_fn()
+
                     if budget_generation != self._nav_budget_generation:
                         logger.warning("Browser route aborted: navigation budget was reset.")
                         await self._safe_abort(route)
                         return
-                    if isinstance(body, (bytes, bytearray)):
-                        if len(body) > _MAX_ROUTE_RESPONSE_BYTES:
-                            logger.warning(
-                                "Browser route aborted oversized response body (%d bytes).",
-                                len(body),
-                            )
-                            await self._safe_abort(route)
-                            return
-                        actual_body_bytes = len(body)
-                    else:
-                        actual_body_bytes = 0
-                    if actual_body_bytes > nav_reserved_bytes:
-                        extra_bytes = actual_body_bytes - nav_reserved_bytes
-                        if not self._reserve_navigation_bytes(budget_generation, extra_bytes):
+                    actual_body_bytes = (
+                        len(body) if isinstance(body, (bytes, bytearray)) else 0
+                    )
+                    # Permanently account for all bytes already downloaded into memory
+                    # so oversized/over-budget bodies cannot be refunded and retried.
+                    delta_bytes = actual_body_bytes - nav_reserved_bytes
+                    nav_reserved_bytes = 0
+                    if delta_bytes > 0:
+                        if not self._reserve_navigation_bytes(budget_generation, delta_bytes):
+                            self._consume_navigation_bytes_clamped(budget_generation, delta_bytes)
                             logger.warning(
                                 "Browser route aborted: navigation byte budget exceeded by response body."
                             )
                             await self._safe_abort(route)
                             return
-                        nav_reserved_bytes = 0
-                    elif actual_body_bytes < nav_reserved_bytes:
-                        self._release_navigation_bytes(
-                            budget_generation, nav_reserved_bytes - actual_body_bytes
+                    elif delta_bytes < 0:
+                        self._release_navigation_bytes(budget_generation, -delta_bytes)
+
+                    if actual_body_bytes > _MAX_ROUTE_RESPONSE_BYTES:
+                        logger.warning(
+                            "Browser route aborted oversized response body (%d bytes).",
+                            actual_body_bytes,
                         )
-                        nav_reserved_bytes = 0
-                    else:
-                        nav_reserved_bytes = 0
+                        await self._safe_abort(route)
+                        return
 
                 await fulfill_fn(response=response)
                 return
@@ -479,42 +516,255 @@ class BrowserService:
             if response is not None:
                 await self._dispose_response(response)
 
+    @staticmethod
+    def _ws_message_size(message: Any) -> int:
+        if isinstance(message, (bytes, bytearray, memoryview)):
+            return len(message)
+        if isinstance(message, str):
+            return len(message.encode("utf-8", errors="ignore"))
+        return 0
+
     async def _ws_route_handler(self, ws_route: Any) -> None:
-        """Block WebSocket connections targeting private or internal hosts."""
+        """Validate and budget WebSocket connections opened by the page."""
+        server_ws: Any = None
+        closed = False
+        deadline_handle: Optional[asyncio.TimerHandle] = None
+
+        def _cancel_deadline() -> None:
+            nonlocal deadline_handle
+            if deadline_handle is not None:
+                deadline_handle.cancel()
+                self._ws_deadline_timers.discard(deadline_handle)
+                deadline_handle = None
+
+        async def _close_endpoint(
+            endpoint: Any,
+            code: Optional[int] = None,
+            reason: Optional[str] = None,
+        ) -> None:
+            close_fn = getattr(endpoint, "close", None)
+            if not callable(close_fn):
+                return
+            # WebSocket pseudo-codes (1005/1006/1015) can be received in close
+            # events but cannot be sent in a close frame.
+            sendable_code = (
+                code if isinstance(code, int) and code not in (1005, 1006, 1015) else None
+            )
+            if sendable_code is not None:
+                try:
+                    res = close_fn(code=sendable_code, reason=reason or "")
+                    if inspect.isawaitable(res):
+                        await res
+                    return
+                except Exception:
+                    logger.debug(
+                        "ws close with code=%s failed; retrying without explicit code.",
+                        sendable_code,
+                        exc_info=True,
+                    )
+            try:
+                res = close_fn()
+                if inspect.isawaitable(res):
+                    await res
+            except Exception:
+                logger.debug("Ignoring ws close error.", exc_info=True)
+
+        def _track_ws_task(coro: Any) -> None:
+            try:
+                task = asyncio.create_task(coro)
+            except RuntimeError:
+                close_coro = getattr(coro, "close", None)
+                if callable(close_coro):
+                    close_coro()
+                return
+            self._ws_close_tasks.add(task)
+            task.add_done_callback(self._ws_close_tasks.discard)
+
+        async def _close(code: int, reason: str) -> None:
+            nonlocal closed
+            if closed:
+                return
+            closed = True
+            _cancel_deadline()
+            await _close_endpoint(ws_route, code, reason)
+            if server_ws is not None and server_ws is not ws_route:
+                await _close_endpoint(server_ws, code, reason)
+
+        async def _close_peer(
+            peer: Any,
+            code: Optional[int] = None,
+            reason: Optional[str] = None,
+        ) -> None:
+            nonlocal closed
+            if closed:
+                return
+            closed = True
+            _cancel_deadline()
+            if peer is not None:
+                await _close_endpoint(peer, code, reason)
+
+        def _schedule_close(code: int, reason: str) -> None:
+            if closed:
+                return
+            _track_ws_task(_close(code, reason))
+
+        def _schedule_peer_close(
+            peer: Any,
+            code: Optional[int] = None,
+            reason: Optional[str] = None,
+        ) -> None:
+            if closed:
+                return
+            _track_ws_task(_close_peer(peer, code, reason))
+
         raw_url = getattr(ws_route, "url", "")
         parsed = urlsplit(raw_url)
         scheme = parsed.scheme.lower()
+        host = _sanitize_log_field(parsed.hostname or "")
         if scheme not in ("ws", "wss") or "://" not in raw_url:
             logger.warning("Browser blocked malformed or non-WS WebSocket URL: %s", _sanitize_log_field(scheme))
-            close_fn = getattr(ws_route, "close", None)
-            if callable(close_fn):
-                try:
-                    await close_fn(code=1008, reason="Disallowed scheme")
-                except Exception:
-                    logger.debug("Ignoring ws_route.close error.", exc_info=True)
+            await _close(1008, "Disallowed scheme")
             return
+
+        budget_generation = self._nav_budget_generation
+        if not self._reserve_navigation_request(budget_generation):
+            logger.warning("Browser WebSocket request budget exhausted | host=%s", host)
+            await _close(1008, "Navigation request budget exhausted")
+            return
+
         http_equiv = ("https://" if scheme == "wss" else "http://") + raw_url.split("://", 1)[1]
         try:
             await ssrf.validate_public_url(http_equiv)
         except ValueError as exc:
             logger.warning("Browser blocked unsafe WebSocket URL (%s)", _sanitize_log_field(str(exc)))
-            close_fn = getattr(ws_route, "close", None)
-            if callable(close_fn):
-                try:
-                    await close_fn(code=1008, reason="Blocked internal target")
-                except Exception:
-                    logger.debug("Ignoring ws_route.close error.", exc_info=True)
+            await _close(1008, "Blocked internal target")
             return
+
+        remaining = self._navigation_remaining_seconds(budget_generation)
+        if remaining is None:
+            logger.warning("Browser WebSocket time budget expired | host=%s", host)
+            await _close(1008, "Navigation time budget expired")
+            return
+
         connect_fn = getattr(ws_route, "connect_to_server", None)
-        if callable(connect_fn):
-            try:
-                connect_fn()
-            except Exception:
-                logger.debug("Ignoring ws_route.connect_to_server error.", exc_info=True)
+        if not callable(connect_fn):
+            return
+
+        try:
+            # In Playwright's Python async_api, WebSocketRoute.connect_to_server()
+            # is synchronous and returns a server-side WebSocketRoute handle; we
+            # also support awaitable return values defensively.
+            connect_result = connect_fn()
+            if inspect.isawaitable(connect_result):
+                server_ws = await asyncio.wait_for(connect_result, timeout=remaining)
+            else:
+                server_ws = connect_result
+        except (asyncio.TimeoutError, TimeoutError):
+            logger.warning("Browser WebSocket connection timed out | host=%s remaining=%.1fs", host, remaining)
+            await _close(1008, "WebSocket connection timed out")
+            return
+        except Exception as exc:
+            logger.warning(
+                "Browser WebSocket connection failed | host=%s error_type=%s",
+                host,
+                type(exc).__name__,
+                exc_info=True,
+            )
+            await _close(1008, "WebSocket connection failed")
+            return
+
+        # Bound forwarded frame bytes and lifetime to the active navigation budget.
+        def _bind_forwarder(source: Any, target: Any, direction: str) -> None:
+            on_msg = getattr(source, "on_message", None)
+            send_fn = getattr(target, "send", None)
+            if not (callable(on_msg) and callable(send_fn)):
+                return
+
+            async def _await_send(awaitable: Any) -> None:
+                try:
+                    await awaitable
+                except Exception:
+                    logger.debug("Ignoring async ws send error (%s).", direction, exc_info=True)
+
+            def _handle_message(message: Any) -> None:
+                if closed:
+                    return
+                if self._navigation_remaining_seconds(budget_generation) is None:
+                    logger.warning(
+                        "Browser WebSocket closed: navigation time budget expired | host=%s direction=%s",
+                        host,
+                        direction,
+                    )
+                    _schedule_close(1008, "Navigation time budget expired")
+                    return
+                size = self._ws_message_size(message)
+                if size > _MAX_ROUTE_RESPONSE_BYTES or not self._reserve_navigation_bytes(
+                    budget_generation, size
+                ):
+                    self._consume_navigation_bytes_clamped(budget_generation, size)
+                    logger.warning(
+                        "Browser WebSocket closed: byte budget exceeded | host=%s direction=%s bytes=%d",
+                        host,
+                        direction,
+                        size,
+                    )
+                    _schedule_close(1008, "Navigation byte budget exhausted")
+                    return
+                try:
+                    send_result = send_fn(message)
+                    if inspect.isawaitable(send_result):
+                        _track_ws_task(_await_send(send_result))
+                except Exception:
+                    logger.debug("Ignoring ws send error (%s).", direction, exc_info=True)
+
+            on_msg(_handle_message)
+
+        def _bind_close_forwarder(source: Any, peer: Any) -> None:
+            on_close = getattr(source, "on_close", None)
+            if not callable(on_close):
+                return
+
+            def _handle_close(
+                code: Any = None,
+                reason: Any = None,
+                *_args: Any,
+                **_kwargs: Any,
+            ) -> None:
+                clean_reason = reason if isinstance(reason, str) else None
+                _schedule_peer_close(peer, code if isinstance(code, int) else None, clean_reason)
+
+            with suppress(Exception):
+                on_close(_handle_close)
+
+        if server_ws is not None and server_ws is not ws_route:
+            _bind_forwarder(ws_route, server_ws, "client->server")
+            _bind_forwarder(server_ws, ws_route, "server->client")
+            _bind_close_forwarder(ws_route, server_ws)
+            _bind_close_forwarder(server_ws, ws_route)
+        else:
+            _bind_close_forwarder(ws_route, None)
+
+        remaining_after = self._navigation_remaining_seconds(budget_generation)
+        if remaining_after is None:
+            await _close(1008, "Navigation time budget expired")
+            return
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return
+        deadline_handle = loop.call_later(
+            remaining_after,
+            lambda: _schedule_close(1008, "Navigation time budget expired"),
+        )
+        self._ws_deadline_timers.add(deadline_handle)
 
     async def _close_unlocked(self) -> None:
         self._cancel_idle_timer()
         self._reset_navigation_budget()
+        for task in list(self._ws_close_tasks):
+            if not task.done():
+                task.cancel()
+        self._ws_close_tasks.clear()
         self._frame_redirect_hops.clear()
         self._pending_nav_redirect = None
         self._in_managed_goto = False

@@ -8,6 +8,7 @@ one tested implementation without cross-service coupling.
 
 from __future__ import annotations
 
+import heapq
 import ipaddress
 import logging
 import time
@@ -44,21 +45,54 @@ class SlidingWindowRateLimiter:
         self._buckets: dict[str, dict[str, list[float]]] = {}
 
     @classmethod
-    def _prune_registry(cls, registry: dict[str, list[float]], cutoff: float) -> None:
+    def _prune_registry(
+        cls,
+        registry: dict[str, list[float]],
+        cutoff: float,
+        *,
+        preserve_key: str | None = None,
+    ) -> None:
+        registry_size_before = len(registry)
         stale_keys = [
             k for k, timestamps in registry.items()
             if not timestamps or timestamps[-1] <= cutoff
         ]
         for k in stale_keys:
             registry.pop(k, None)
-        while len(registry) >= cls._MAX_REGISTRY_KEYS:
+
+        # Only evict active keys if removing stale entries still leaves the
+        # registry at or above the high-water mark.
+        if len(registry) < cls._MAX_REGISTRY_KEYS:
+            return
+
+        # Batch-evict down to a low-water mark strictly below _MAX_REGISTRY_KEYS
+        # (including when _MAX_REGISTRY_KEYS == 1 -> target 0) rather than
+        # rescanning on every request above the cap.
+        low_water_mark = min(cls._MAX_REGISTRY_KEYS - 1, cls._MAX_REGISTRY_KEYS // 2)
+        evict_count = max(0, len(registry) - low_water_mark)
+        candidates = [
+            item for item in registry.items()
+            if preserve_key is None or item[0] != preserve_key
+        ]
+        if evict_count > 0 and candidates:
             # Prefer evicting low-attempt spray keys (tie-broken by oldest activity)
             # so actively throttled accounts/IPs cannot be flushed by spray traffic.
-            victim_key = min(
-                registry.items(),
-                key=lambda item: (len(item[1]), item[1][-1] if item[1] else 0.0),
-            )[0]
-            registry.pop(victim_key, None)
+            victims = heapq.nsmallest(
+                min(evict_count, len(candidates)),
+                candidates,
+                key=lambda item: (
+                    sum(1 for t in item[1] if t > cutoff),
+                    item[1][-1] if item[1] else 0.0,
+                ),
+            )
+            for victim_key, _ in victims:
+                registry.pop(victim_key, None)
+            logger.warning(
+                "Rate limit registry pruned | before=%d evicted=%d stale_pruned=%d",
+                registry_size_before,
+                len(victims),
+                len(stale_keys),
+            )
 
     def check_registry(
         self,
@@ -74,8 +108,10 @@ class SlidingWindowRateLimiter:
         now = time.monotonic()
         cutoff = now - window
 
-        if len(registry) >= min(1024, self._MAX_REGISTRY_KEYS):
-            self._prune_registry(registry, cutoff)
+        if len(registry) > self._MAX_REGISTRY_KEYS or (
+            len(registry) == self._MAX_REGISTRY_KEYS and key not in registry
+        ):
+            self._prune_registry(registry, cutoff, preserve_key=key)
 
         history = [t for t in registry.get(key, []) if t > cutoff]
         if not history:

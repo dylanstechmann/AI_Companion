@@ -13,7 +13,7 @@ from functools import lru_cache
 from pathlib import Path
 from typing import Literal
 
-from pydantic import field_validator, model_validator
+from pydantic import Field, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -66,6 +66,9 @@ class Settings(BaseSettings):
     SANDBOX_TIMEOUT_SECONDS: int = 30
     SANDBOX_MAX_OUTPUT_BYTES: int = 1_048_576
     SANDBOX_MAX_CONCURRENCY: int = 4
+    SANDBOX_MAX_MEMORY_BYTES: int = Field(2 * 1024 * 1024 * 1024, ge=256 * 1024 * 1024)
+    SANDBOX_MAX_JAVASCRIPT_MEMORY_BYTES: int = Field(8 * 1024 * 1024 * 1024, ge=1024 * 1024 * 1024)
+    SANDBOX_MAX_OPEN_FILES: int = Field(64, ge=16)
     SANDBOX_ALLOW_LLM_TOOL: bool = False
     SANDBOX_ALLOW_LLM_EMAIL_TOOL: bool = False
 

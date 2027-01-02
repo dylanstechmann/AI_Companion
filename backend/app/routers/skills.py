@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import inspect
 import logging
 
 from fastapi import APIRouter, Depends, HTTPException, Request
@@ -24,6 +25,7 @@ logger = logging.getLogger(__name__)
 router = APIRouter(tags=["Skills"])
 
 SKILL_EXECUTION_TIMEOUT_SECONDS = 60.0
+SKILL_DELETE_LOCK_TIMEOUT_SECONDS = 5.0
 
 
 @router.get("/api/skills", response_model=SkillListResponse)
@@ -32,7 +34,8 @@ async def list_skills(request: Request) -> SkillListResponse:
     sm = state.get_skill_manager(request.app)
     if sm is None:
         return SkillListResponse(skills=[])
-    return SkillListResponse(skills=sm.discover())
+    discovered = await asyncio.to_thread(sm.discover)
+    return SkillListResponse(skills=discovered)
 
 
 @router.post("/api/skills", response_model=SkillCreateResponse)
@@ -74,8 +77,34 @@ async def delete_skill(
     sm = state.get_skill_manager(request.app)
     if sm is None:
         raise HTTPException(503, "Skill manager not initialised.")
+    delete_params = inspect.signature(sm.delete_skill).parameters
+    accepts_lock_timeout = "lock_timeout" in delete_params or any(
+        p.kind == inspect.Parameter.VAR_KEYWORD for p in delete_params.values()
+    )
     try:
-        success = sm.delete_skill(skill_name)
+        if accepts_lock_timeout:
+            success = await asyncio.wait_for(
+                asyncio.to_thread(
+                    sm.delete_skill,
+                    skill_name,
+                    lock_timeout=SKILL_DELETE_LOCK_TIMEOUT_SECONDS,
+                ),
+                timeout=SKILL_DELETE_LOCK_TIMEOUT_SECONDS + 1.0,
+            )
+        else:
+            success = await asyncio.wait_for(
+                asyncio.to_thread(sm.delete_skill, skill_name),
+                timeout=SKILL_DELETE_LOCK_TIMEOUT_SECONDS,
+            )
+    except (asyncio.TimeoutError, TimeoutError) as exc:
+        logger.warning(
+            "Skill deletion timed out waiting on lock | user_id=%s skill=%r",
+            user.get("id"),
+            sanitize_log_value(skill_name, 64),
+        )
+        raise HTTPException(
+            503, "Skill is currently busy; please try again shortly."
+        ) from exc
     except ValueError as exc:
         logger.warning("Skill deletion rejected: invalid name | user_id=%s", user.get("id"))
         raise HTTPException(400, "Invalid skill name.") from exc

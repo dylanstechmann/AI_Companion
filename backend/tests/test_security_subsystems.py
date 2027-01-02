@@ -4,6 +4,7 @@ import asyncio
 from contextlib import aclosing
 import gzip
 import os
+import shutil
 import socket
 import ssl
 import sys
@@ -62,6 +63,105 @@ class CodeSandboxSecurityTests(unittest.TestCase):
             )
         self.assertEqual(res["exit_code"], 0)
         self.assertEqual(res["stdout"].strip(), "NONE NONE NONE")
+
+    def test_sandbox_preexec_applies_memory_and_file_descriptor_limits(self):
+        import resource
+
+        calls = []
+        with patch("app.sandbox.os.setsid"), patch(
+            "resource.setrlimit", side_effect=lambda kind, limits: calls.append((kind, limits))
+        ):
+            sandbox._make_preexec_limits(2)()
+
+        limits = dict(calls)
+        self.assertEqual(limits[resource.RLIMIT_AS], (self.settings.SANDBOX_MAX_MEMORY_BYTES,) * 2)
+        self.assertEqual(limits[resource.RLIMIT_NOFILE], (self.settings.SANDBOX_MAX_OPEN_FILES,) * 2)
+        self.assertIn(resource.RLIMIT_CPU, limits)
+        self.assertIn(resource.RLIMIT_FSIZE, limits)
+
+        # Tighter container hard limits clamp desired rlimits cleanly instead of failing.
+        clamped_calls = []
+        with patch("app.sandbox.os.setsid"), patch(
+            "resource.getrlimit",
+            side_effect=lambda kind: (16, 32) if kind == resource.RLIMIT_NOFILE else (resource.RLIM_INFINITY, resource.RLIM_INFINITY),
+        ), patch(
+            "resource.setrlimit",
+            side_effect=lambda kind, lims: clamped_calls.append((kind, lims)),
+        ):
+            sandbox._make_preexec_limits(2)()
+        self.assertEqual(dict(clamped_calls)[resource.RLIMIT_NOFILE], (32, 32))
+
+    def test_sandbox_settings_bounds_and_real_subprocess_rlimits(self):
+        from pydantic import ValidationError
+
+        with self.assertRaises(ValidationError):
+            config.Settings(_env_file=None, SANDBOX_MAX_MEMORY_BYTES=64 * 1024 * 1024)
+        with self.assertRaises(ValidationError):
+            config.Settings(_env_file=None, SANDBOX_MAX_JAVASCRIPT_MEMORY_BYTES=512 * 1024 * 1024)
+        with self.assertRaises(ValidationError):
+            config.Settings(_env_file=None, SANDBOX_MAX_OPEN_FILES=8)
+
+        sb = sandbox.CodeSandbox()
+        env_res = asyncio.run(
+            sb.execute(
+                "python",
+                "import os; print(os.environ['OPENBLAS_NUM_THREADS'], os.environ['OMP_NUM_THREADS'], os.environ['MKL_NUM_THREADS'], os.environ['NODE_OPTIONS'])",
+            )
+        )
+        self.assertEqual(env_res["exit_code"], 0, env_res["stderr"])
+        self.assertEqual(env_res["stdout"].strip(), "1 1 1 --max-old-space-size=128")
+
+        if os.name == "posix":
+            # Enforce RLIMIT_NOFILE in a real Python subprocess.
+            self.settings.SANDBOX_MAX_OPEN_FILES = 20
+            fd_code = (
+                "handles = []\n"
+                "for i in range(40):\n"
+                "    handles.append(open(f'f_{i}.txt', 'w'))\n"
+            )
+            fd_res = asyncio.run(sb.execute("python", fd_code))
+            self.assertNotEqual(fd_res["exit_code"], 0)
+            self.assertIn("too many open files", fd_res["stderr"].lower())
+
+            # Enforce RLIMIT_AS in a real Python subprocess.
+            self.settings.SANDBOX_MAX_OPEN_FILES = 64
+            self.settings.SANDBOX_MAX_MEMORY_BYTES = 256 * 1024 * 1024
+            mem_res = asyncio.run(sb.execute("python", "buf = bytearray(512 * 1024 * 1024)"))
+            self.assertNotEqual(mem_res["exit_code"], 0)
+            self.assertIn("memoryerror", mem_res["stderr"].lower())
+
+    def test_sandbox_javascript_applies_bounded_heap_and_address_space_limits(self):
+        import resource
+
+        calls = []
+        with patch("app.sandbox.os.setsid"), patch(
+            "resource.setrlimit", side_effect=lambda kind, limits: calls.append((kind, limits))
+        ):
+            sandbox._make_preexec_limits(2, "javascript")()
+        limits = dict(calls)
+        self.assertEqual(limits[resource.RLIMIT_AS], (self.settings.SANDBOX_MAX_JAVASCRIPT_MEMORY_BYTES,) * 2)
+        self.assertEqual(limits[resource.RLIMIT_NOFILE], (self.settings.SANDBOX_MAX_OPEN_FILES,) * 2)
+
+        env = sandbox._scrubbed_env(Path(self.directory.name))
+        self.assertEqual(env["NODE_OPTIONS"], "--max-old-space-size=128")
+        self.assertEqual(env["OPENBLAS_NUM_THREADS"], "1")
+
+    @unittest.skipUnless(shutil.which("node") or os.environ.get("CI"), "Node.js is required for JavaScript sandbox tests")
+    def test_sandbox_javascript_runs_with_bounded_heap_and_address_space(self):
+        if not shutil.which("node"):
+            self.fail("CI must provide Node.js for the JavaScript sandbox startup test")
+
+        sb = sandbox.CodeSandbox()
+        res = asyncio.run(sb.execute("javascript", "console.log('ok')"))
+        self.assertEqual(res["exit_code"], 0, res["stderr"])
+        self.assertEqual(res["stdout"].strip(), "ok")
+
+        async def _stream_js():
+            return [ev async for ev in sb.execute_streaming("javascript", "console.log('stream-ok')")]
+
+        events = asyncio.run(_stream_js())
+        self.assertEqual([e for e in events if e.get("type") == "status"][-1]["exit_code"], 0)
+        self.assertTrue(any(e.get("text") == "stream-ok" for e in events if e.get("type") == "output"))
 
     def test_sandbox_timeout_kills_grandchild_process_group_and_caps_large_output(self):
         self.settings.SANDBOX_TIMEOUT_SECONDS = 1
@@ -356,6 +456,156 @@ class SkillsAndBrowserAndToolsSecurityTests(AppRouteTestCase):
             )
             (manual_dir / "handler.py").write_text("async def web_search(): return 1\n", encoding="utf-8")
             self.assertFalse(sm.load("manual_shadow"))
+
+    def test_skill_schema_skips_nameless_and_non_dict_manifest_entries(self):
+        sm = skills.SkillManager(skills_dir=self.skills_dir)
+        asyncio.run(
+            sm.create_skill(
+                "nameless_schema",
+                "contains malformed function entries",
+                "async def ok():\n    return 'ok'\n",
+                ["not-an-object", {"description": "missing name"}, {"name": "ok", "description": "valid", "parameters": {"type": "object", "properties": {}}}],
+            )
+        )
+        self.assertIn("nameless_schema", sm.loaded_skills)
+        schemas = sm.get_tools_schema()
+        self.assertEqual([s["function"]["name"] for s in schemas], ["ok"])
+        self.assertEqual(asyncio.run(sm.execute("nameless_schema", "ok", {"extra": 1})), "ok")
+        sm.unload("nameless_schema")
+
+    def test_create_skill_timeout_rolls_back_and_concurrent_reads_are_safe(self):
+        sm = skills.SkillManager(skills_dir=self.skills_dir)
+        asyncio.run(
+            sm.create_skill(
+                "existing_skill",
+                "baseline",
+                "async def ping():\n    return 'pong'\n",
+                [{"name": "ping", "description": "ping", "parameters": {}}],
+            )
+        )
+
+        # Concurrent creates + schema reads + tool executions do not raise dict-mutation errors.
+        async def _concurrent():
+            async def _writer(idx: int):
+                await sm.create_skill(
+                    f"worker_{idx}",
+                    "worker",
+                    f"async def run_{idx}():\n    return {idx}\n",
+                    [{"name": f"run_{idx}", "description": "run", "parameters": {}}],
+                )
+
+            async def _reader():
+                for _ in range(25):
+                    schemas = sm.get_tools_schema()
+                    self.assertTrue(any(s["function"]["name"] == "ping" for s in schemas))
+                    res = await sm.execute_tool_call("ping", "{}")
+                    self.assertEqual(res, '"pong"')
+                    await asyncio.sleep(0)
+
+            await asyncio.gather(*(_writer(i) for i in range(6)), _reader())
+
+        asyncio.run(_concurrent())
+        for i in range(6):
+            self.assertIn(f"worker_{i}", sm.loaded_skills)
+            sm.unload(f"worker_{i}")
+
+        # Slow import times out cleanly, keeps get_tools_schema unblocked, never
+        # publishes to loaded_skills even transiently, and rolls back when released
+        # (including unlinking newly created files inside a pre-existing empty dir).
+        started = threading.Event()
+        release = threading.Event()
+        self.addCleanup(release.set)
+
+        preexisting_dir = self.skills_dir / "slow_import"
+        preexisting_dir.mkdir(parents=True, exist_ok=True)
+        # Expose events to the skill handler via a module-level hook for deterministic sync.
+        import types as _types
+
+        gate_mod = _types.ModuleType("_test_skill_import_gate")
+        gate_mod.started = started
+        gate_mod.release = release
+        slow_code = (
+            "import _test_skill_import_gate as _g\n"
+            "_g.started.set()\n"
+            "_g.release.wait(timeout=5.0)\n"
+            "async def nope():\n"
+            "    return 'no'\n"
+        )
+
+        # Spy on loaded_skills writes to confirm slow_import is never published transiently.
+        published_names: list[str] = []
+
+        class _TrackedDict(dict):
+            def __setitem__(self, k, v):
+                published_names.append(k)
+                super().__setitem__(k, v)
+
+        sm.loaded_skills = _TrackedDict(sm.loaded_skills)
+
+        with patch.dict(sys.modules, {"_test_skill_import_gate": gate_mod}), patch.object(
+            skills, "SKILL_IMPORT_TIMEOUT_SECONDS", 0.05
+        ):
+            async def _timeout_and_delete_busy():
+                with self.assertRaisesRegex(ValueError, "timed out"):
+                    await sm.create_skill(
+                        "slow_import",
+                        "hangs on import",
+                        slow_code,
+                        [{"name": "nope", "description": "nope", "parameters": {}}],
+                    )
+                self.assertTrue(started.is_set())
+                # Existing skill schema stays readable while the timed-out thread is still blocked.
+                self.assertEqual(
+                    [s["function"]["name"] for s in sm.get_tools_schema()],
+                    ["ping"],
+                )
+
+                # DELETE /api/skills/slow_import must offload off the event loop and return 503 when lock is busy.
+                headers = self.headers(self.register("delbusy@example.test", "strong-password", "DelBusy"))
+                loop_ticks = 0
+
+                async def _ticker():
+                    nonlocal loop_ticks
+                    for _ in range(4):
+                        loop_ticks += 1
+                        await asyncio.sleep(0.01)
+
+                with patch.object(self.main, "skill_manager", sm), patch(
+                    "app.routers.skills.SKILL_DELETE_LOCK_TIMEOUT_SECONDS", 0.06
+                ):
+                    from app.routers import skills as skills_router
+
+                    fake_req = types.SimpleNamespace(app=self.main.app)
+                    tick_task = asyncio.create_task(_ticker())
+                    with self.assertRaises(Exception) as exc_ctx:
+                        await skills_router.delete_skill(
+                            "slow_import", fake_req, user={"id": 1}
+                        )
+                    await tick_task
+                self.assertEqual(getattr(exc_ctx.exception, "status_code", None), 503)
+                self.assertGreaterEqual(loop_ticks, 2, "Event loop was blocked during delete_skill!")
+                # Also verify HTTP status code via TestClient.
+                with patch.object(self.main, "skill_manager", sm), patch(
+                    "app.routers.skills.SKILL_DELETE_LOCK_TIMEOUT_SECONDS", 0.05
+                ):
+                    busy_res = self.client.delete("/api/skills/slow_import", headers=headers)
+                self.assertEqual(busy_res.status_code, 503, busy_res.text)
+
+            asyncio.run(_timeout_and_delete_busy())
+
+        release.set()
+        # Wait briefly for the worker thread to finish rollback after release.
+        deadline = time.monotonic() + 2.0
+        while time.monotonic() < deadline and (
+            (preexisting_dir / "skill.json").exists() or (preexisting_dir / "handler.py").exists()
+        ):
+            time.sleep(0.02)
+        self.assertNotIn("slow_import", sm.loaded_skills)
+        self.assertNotIn("slow_import", published_names)
+        self.assertNotIn("_skill_slow_import", sys.modules)
+        self.assertFalse((preexisting_dir / "skill.json").exists())
+        self.assertFalse((preexisting_dir / "handler.py").exists())
+        sm.unload("existing_skill")
 
     def test_execute_skill_endpoint_times_out(self):
         sm = skills.SkillManager(skills_dir=self.skills_dir)
@@ -708,6 +958,151 @@ class SkillsAndBrowserAndToolsSecurityTests(AppRouteTestCase):
             malformed_ws.close.assert_awaited_once()
             malformed_ws.connect_to_server.assert_not_called()
 
+            # Public WebSockets use Playwright's synchronous connect_to_server() and
+            # enforce navigation request, byte, and deadline budgets across frames.
+            class _FakeWSRoute:
+                def __init__(self, url: str = "", server: Any = None):
+                    self.url = url
+                    self._server = server
+                    self.msg_handlers: list[Any] = []
+                    self.close_handlers: list[Any] = []
+                    self.sent: list[Any] = []
+                    self.close = AsyncMock()
+                    self.connect_to_server = Mock(return_value=server)
+
+                def on_message(self, fn):
+                    self.msg_handlers.append(fn)
+
+                def on_close(self, fn):
+                    self.close_handlers.append(fn)
+
+                def send(self, msg):
+                    self.sent.append(msg)
+
+            bs._reset_navigation_budget()
+            requests_before_ws = bs._nav_requests_used
+            server_ws = _FakeWSRoute()
+            allowed_ws = _FakeWSRoute("wss://example.com/socket", server=server_ws)
+            with patch("app.browser._MAX_NAVIGATION_BYTES", 20), patch(
+                "app.browser.ssrf.validate_public_url",
+                AsyncMock(return_value="https://example.com/socket"),
+            ):
+                await bs._ws_route_handler(allowed_ws)
+                allowed_ws.connect_to_server.assert_called_once()
+                allowed_ws.close.assert_not_awaited()
+                self.assertEqual(bs._nav_requests_used, requests_before_ws + 1)
+
+                # Frames within byte budget forward both directions and debit budget.
+                allowed_ws.msg_handlers[0]("hello")  # 5 bytes client->server
+                server_ws.msg_handlers[0](b"12345")  # 5 bytes server->client
+                self.assertEqual(server_ws.sent, ["hello"])
+                self.assertEqual(allowed_ws.sent, [b"12345"])
+                self.assertEqual(bs._nav_bytes_used, 10)
+
+                # Frame exceeding remaining byte budget closes both endpoints without forwarding.
+                server_ws.msg_handlers[0](b"X" * 15)
+                await asyncio.sleep(0)
+                allowed_ws.close.assert_awaited_once()
+                server_ws.close.assert_awaited_once()
+                self.assertEqual(allowed_ws.sent, [b"12345"])
+                self.assertEqual(bs._nav_bytes_used, 20)
+
+            # Navigation deadline timer automatically closes an open WebSocket.
+            bs._reset_navigation_budget()
+            bs._nav_deadline = time.monotonic() + 0.05
+            timed_server = _FakeWSRoute()
+            timed_ws = _FakeWSRoute("wss://example.com/timed", server=timed_server)
+            with patch(
+                "app.browser.ssrf.validate_public_url",
+                AsyncMock(return_value="https://example.com/timed"),
+            ):
+                await bs._ws_route_handler(timed_ws)
+            await asyncio.sleep(0.1)
+            timed_ws.close.assert_awaited_once()
+            timed_server.close.assert_awaited_once()
+
+            # Client close propagates to server_ws and cancels deadline timer without re-closing ws_route.
+            bs._reset_navigation_budget()
+            c_server = _FakeWSRoute()
+            c_ws = _FakeWSRoute("wss://example.com/client-close", server=c_server)
+            with patch(
+                "app.browser.ssrf.validate_public_url",
+                AsyncMock(return_value="https://example.com/client-close"),
+            ):
+                await bs._ws_route_handler(c_ws)
+            self.assertEqual(len(bs._ws_deadline_timers), 1)
+            c_ws.close_handlers[0](1000, "client bye")
+            await asyncio.sleep(0)
+            c_server.close.assert_awaited_once_with(code=1000, reason="client bye")
+            c_ws.close.assert_not_awaited()
+            self.assertEqual(len(bs._ws_deadline_timers), 0)
+
+            # Server close with non-sendable pseudo-code (1006) propagates via fallback close() to ws_route.
+            bs._reset_navigation_budget()
+            s_server = _FakeWSRoute()
+            s_ws = _FakeWSRoute("wss://example.com/server-close", server=s_server)
+            with patch(
+                "app.browser.ssrf.validate_public_url",
+                AsyncMock(return_value="https://example.com/server-close"),
+            ):
+                await bs._ws_route_handler(s_ws)
+            s_server.close_handlers[0](1006, "")
+            await asyncio.sleep(0)
+            s_ws.close.assert_awaited_once_with()
+            s_server.close.assert_not_awaited()
+            self.assertEqual(len(bs._ws_deadline_timers), 0)
+
+            # Awaitable send() implementations are awaited cleanly without leaking coroutines.
+            bs._reset_navigation_budget()
+            async_server = _FakeWSRoute()
+            async_server.send = AsyncMock()
+            async_ws = _FakeWSRoute("wss://example.com/async-send", server=async_server)
+            async_ws.send = AsyncMock()
+            with patch(
+                "app.browser.ssrf.validate_public_url",
+                AsyncMock(return_value="https://example.com/async-send"),
+            ):
+                await bs._ws_route_handler(async_ws)
+            async_ws.msg_handlers[0]("ping")
+            async_server.msg_handlers[0]("pong")
+            await asyncio.sleep(0)
+            async_server.send.assert_awaited_once_with("ping")
+            async_ws.send.assert_awaited_once_with("pong")
+
+            budget_ws = Mock(
+                url="wss://example.com/limited",
+                close=AsyncMock(),
+                connect_to_server=Mock(),
+            )
+            bs._reset_navigation_budget()
+            bs._nav_requests_used = browser._MAX_NAVIGATION_REQUESTS
+            await bs._ws_route_handler(budget_ws)
+            budget_ws.close.assert_awaited_once()
+            budget_ws.connect_to_server.assert_not_called()
+
+            # Sync connect_to_server errors (real Playwright) and async timeout errors both close cleanly.
+            bs._reset_navigation_budget()
+            sync_failed_ws = Mock(
+                url="wss://example.com/failing",
+                close=AsyncMock(),
+                connect_to_server=Mock(side_effect=RuntimeError("sync connect failed")),
+            )
+            with patch("app.browser.ssrf.validate_public_url", AsyncMock(return_value="https://example.com/failing")):
+                await bs._ws_route_handler(sync_failed_ws)
+            sync_failed_ws.connect_to_server.assert_called_once()
+            sync_failed_ws.close.assert_awaited_once()
+
+            async_timeout_ws = Mock(
+                url="wss://example.com/failing",
+                close=AsyncMock(),
+                connect_to_server=AsyncMock(side_effect=asyncio.TimeoutError()),
+            )
+            with patch("app.browser.ssrf.validate_public_url", AsyncMock(return_value="https://example.com/failing")):
+                await bs._ws_route_handler(async_timeout_ws)
+            async_timeout_ws.connect_to_server.assert_awaited_once()
+            async_timeout_ws.close.assert_awaited_once()
+            bs._reset_navigation_budget()
+
         asyncio.run(_run_routes())
 
         # Empty/whitespace screenshot URL takes screenshot of current page without raising ValueError
@@ -783,6 +1178,42 @@ class SkillsAndBrowserAndToolsSecurityTests(AppRouteTestCase):
                     third_resp.body.assert_awaited_once()
                     third_resp.dispose.assert_awaited_once()
 
+                    # Over-budget bytes already downloaded are NOT refunded; subsequent requests abort before body().
+                    fourth_resp = Mock(status=200, headers={}, dispose=AsyncMock())
+                    fourth_resp.body = AsyncMock(return_value=b"d" * 100)
+                    fourth_route = _make_route(fourth_resp)
+                    await bs._route_handler(fourth_route)
+                    fourth_route.abort.assert_awaited_once()
+                    fourth_route.fulfill.assert_not_awaited()
+                    fourth_resp.body.assert_not_awaited()
+                    fourth_resp.dispose.assert_awaited_once()
+
+                # Concurrent chunked (no Content-Length) subresources do not starve each other.
+                with patch("app.browser._MAX_ROUTE_RESPONSE_BYTES", 400):
+                    bs._reset_navigation_budget()
+                    gate = asyncio.Event()
+                    in_body = 0
+
+                    async def _chunked_body():
+                        nonlocal in_body
+                        in_body += 1
+                        if in_body == 6:
+                            gate.set()
+                        await asyncio.wait_for(gate.wait(), timeout=2.0)
+                        return b"x" * 100
+
+                    with patch("asyncio.BaseEventLoop.getaddrinfo", side_effect=_fake_pub_dns):
+                        routes = []
+                        for _ in range(6):
+                            resp = Mock(status=200, headers={}, dispose=AsyncMock())
+                            resp.body = AsyncMock(side_effect=_chunked_body)
+                            routes.append(_make_route(resp))
+                        await asyncio.gather(*(bs._route_handler(r) for r in routes))
+                    for r in routes:
+                        r.fulfill.assert_awaited_once()
+                        r.abort.assert_not_awaited()
+                    self.assertEqual(bs._nav_bytes_used, 600)
+
         asyncio.run(_run())
 
     def test_browser_navigation_request_budget(self):
@@ -821,6 +1252,80 @@ class SkillsAndBrowserAndToolsSecurityTests(AppRouteTestCase):
                     third_route.abort.assert_awaited_once()
                     third_route.fulfill.assert_not_awaited()
                     self.assertEqual(third_route.fetch.await_count, 0)
+
+                # Subresource redirect hops also count against _MAX_NAVIGATION_REQUESTS.
+                bs._reset_navigation_budget()
+                r302_1 = Mock(status=302, headers={"location": "https://example.com/hop1"}, dispose=AsyncMock())
+                r302_2 = Mock(status=302, headers={"location": "https://example.com/hop2"}, dispose=AsyncMock())
+                r200 = Mock(status=200, headers={}, dispose=AsyncMock())
+                redir_route = Mock(
+                    request=Mock(
+                        url="https://example.com/start",
+                        method="GET",
+                        is_navigation_request=Mock(return_value=False),
+                    ),
+                    fetch=AsyncMock(side_effect=[r302_1, r302_2, r200]),
+                    fulfill=AsyncMock(),
+                    abort=AsyncMock(),
+                )
+                with patch("asyncio.BaseEventLoop.getaddrinfo", side_effect=_fake_pub_dns):
+                    await bs._route_handler(redir_route)
+                redir_route.abort.assert_awaited_once()
+                redir_route.fulfill.assert_not_awaited()
+                self.assertEqual(redir_route.fetch.await_count, 2)
+
+        asyncio.run(_run())
+
+    def test_browser_navigation_time_budget_expires_and_resets(self):
+        async def _run():
+            bs = browser.BrowserService()
+            response = Mock(status=200, headers={}, dispose=AsyncMock())
+            route = Mock(
+                request=Mock(
+                    url="https://example.com/ok",
+                    method="GET",
+                    is_navigation_request=Mock(return_value=False),
+                ),
+                fetch=AsyncMock(return_value=response),
+                fulfill=AsyncMock(),
+                abort=AsyncMock(),
+            )
+
+            bs._reset_navigation_budget()
+            bs._nav_deadline = time.monotonic() - 1
+            self.assertIsNone(bs._navigation_remaining_seconds(bs._nav_budget_generation))
+            await bs._route_handler(route)
+            route.abort.assert_awaited_once()
+            route.fetch.assert_not_awaited()
+            route.fulfill.assert_not_awaited()
+
+            bs._reset_navigation_budget()
+            self.assertGreater(bs._navigation_remaining_seconds(bs._nav_budget_generation), 0)
+
+            # Slow response.body() read is bounded by the remaining navigation deadline.
+            async def _slow_body():
+                await asyncio.sleep(5.0)
+                return b"late"
+
+            slow_resp = Mock(status=200, headers={}, dispose=AsyncMock())
+            slow_resp.body = AsyncMock(side_effect=_slow_body)
+            slow_route = Mock(
+                request=Mock(
+                    url="https://example.com/slow-body",
+                    method="GET",
+                    is_navigation_request=Mock(return_value=False),
+                ),
+                fetch=AsyncMock(return_value=slow_resp),
+                fulfill=AsyncMock(),
+                abort=AsyncMock(),
+            )
+            bs._reset_navigation_budget()
+            bs._nav_deadline = time.monotonic() + 0.05
+            with patch("app.browser.ssrf.validate_public_url", AsyncMock(return_value="https://example.com/slow-body")):
+                await bs._route_handler(slow_route)
+            slow_route.abort.assert_awaited_once()
+            slow_route.fulfill.assert_not_awaited()
+            slow_resp.dispose.assert_awaited_once()
 
         asyncio.run(_run())
 
