@@ -10,9 +10,14 @@ import {
   clearPendingPayment,
   clearPendingPaymentIfMatches,
   extractInvoiceId,
+  formatInvoiceStatusMessage,
+  getVisibilityResumeDelayMs,
+  isRecoverableInvoiceHttpStatus,
   isTerminalInvoiceHttpStatus,
+  parseRetryAfterMs,
   readPendingPayment,
   resolveSelectedPack,
+  shouldRetainPendingInvoice,
   writePendingPayment,
 } from '../src/utils/paymentSession.js';
 
@@ -98,15 +103,70 @@ test('isTerminalInvoiceHttpStatus only treats definitive 4xx responses as termin
 });
 
 test('classifyInvoiceStatus separates paid, terminal, and pending', () => {
-  for (const status of ['paid', 'confirmed', 'complete', 'completed', 'PAID', ' Confirmed ']) {
+  for (const status of ['paid', 'confirmed', 'complete', 'completed', 'settled', 'PAID', ' Confirmed ', 'Settled']) {
     assert.equal(classifyInvoiceStatus(status), 'paid', status);
   }
-  for (const status of ['failed', 'expired', 'canceled', 'cancelled', 'not_found', 'error', 'FAILED']) {
+  for (const status of ['failed', 'expired', 'canceled', 'cancelled', 'not_found', 'error', 'invalid', 'voided', 'FAILED', 'Invalid']) {
     assert.equal(classifyInvoiceStatus(status), 'terminal', status);
   }
   for (const status of ['pending', 'processing', 'new', '', null, undefined, 42]) {
     assert.equal(classifyInvoiceStatus(status), 'pending', String(status));
   }
+});
+
+test('isRecoverableInvoiceHttpStatus and shouldRetainPendingInvoice govern pending retention', () => {
+  for (const status of [401, 403, 408, 429, 500, 502, 503]) {
+    assert.equal(isRecoverableInvoiceHttpStatus(status), true, String(status));
+    assert.equal(shouldRetainPendingInvoice({ httpStatus: status }), true, String(status));
+  }
+  for (const status of [400, 404, 410, 422]) {
+    assert.equal(isRecoverableInvoiceHttpStatus(status), false, String(status));
+    assert.equal(shouldRetainPendingInvoice({ httpStatus: status }), false, String(status));
+  }
+  assert.equal(isRecoverableInvoiceHttpStatus(200), false);
+  assert.equal(isRecoverableInvoiceHttpStatus(null), false);
+  assert.equal(shouldRetainPendingInvoice({ timedOut: true }), true);
+  assert.equal(shouldRetainPendingInvoice({ outcome: 'pending' }), true);
+  assert.equal(shouldRetainPendingInvoice({ outcome: 'paid' }), false);
+  assert.equal(shouldRetainPendingInvoice({ outcome: 'terminal' }), false);
+});
+
+test('parseRetryAfterMs handles delta-seconds, HTTP-dates, clamping, and invalid headers', () => {
+  assert.equal(parseRetryAfterMs('10', 4000, 60_000, NOW), 10_000);
+  assert.equal(parseRetryAfterMs('1', 4000, 60_000, NOW), 4000);
+  assert.equal(parseRetryAfterMs('120', 4000, 60_000, NOW), 60_000);
+  assert.equal(parseRetryAfterMs(' 7.2 ', 4000, 60_000, NOW), 7200);
+
+  const futureDate = new Date(NOW + 15_000).toUTCString();
+  assert.equal(parseRetryAfterMs(futureDate, 4000, 60_000, NOW), 15_000);
+  const pastDate = new Date(NOW - 5000).toUTCString();
+  assert.equal(parseRetryAfterMs(pastDate, 4000, 60_000, NOW), 4000);
+  const farFutureDate = new Date(NOW + 180_000).toUTCString();
+  assert.equal(parseRetryAfterMs(farFutureDate, 4000, 60_000, NOW), 60_000);
+
+  for (const invalid of [null, undefined, '', '   ', 'not-a-date', '-5']) {
+    assert.equal(parseRetryAfterMs(invalid, 4000, 60_000, NOW), 4000, String(invalid));
+  }
+});
+
+test('getVisibilityResumeDelayMs preserves active Retry-After backoff windows', () => {
+  assert.equal(getVisibilityResumeDelayMs(0, NOW), 0);
+  assert.equal(getVisibilityResumeDelayMs(NOW - 1000, NOW), 0);
+  assert.equal(getVisibilityResumeDelayMs(NOW + 12_500, NOW), 12_500);
+  assert.equal(getVisibilityResumeDelayMs(null, NOW), 0);
+  assert.equal(getVisibilityResumeDelayMs(NaN, NOW), 0);
+});
+
+test('formatInvoiceStatusMessage provides distinct provider-aware copy for terminal states', () => {
+  assert.match(formatInvoiceStatusMessage('expired', 'stripe'), /checkout session expired/i);
+  assert.match(formatInvoiceStatusMessage('expired', 'paypal'), /checkout session expired/i);
+  assert.match(formatInvoiceStatusMessage('expired', 'btcpay'), /invoice expired before payment settled/i);
+  assert.match(formatInvoiceStatusMessage('failed', 'stripe'), /did not complete/i);
+  assert.match(formatInvoiceStatusMessage('invalid', 'btcpay'), /did not complete/i);
+  assert.match(formatInvoiceStatusMessage('cancelled', 'paypal'), /was cancelled/i);
+  assert.match(formatInvoiceStatusMessage('voided', 'stripe'), /was cancelled/i);
+  assert.match(formatInvoiceStatusMessage('not_found', 'stripe'), /could not find/i);
+  assert.match(formatInvoiceStatusMessage('custom_reason', 'stripe'), /custom reason/i);
 });
 
 test('write/read round-trips a pending payment record', () => {
@@ -356,9 +416,32 @@ test('PaymentModal restores, persists, and clears the pending payment', () => {
   assert.match(paymentModalSource, /readPendingPayment\(undefined, userId\)/);
   assert.match(paymentModalSource, /writePendingPayment\(\{/);
   assert.match(paymentModalSource, /clearPendingPaymentIfMatches\(pendingInvoiceId\)/);
-  assert.match(paymentModalSource, /startPolling\(record\.invoiceId, 0\)/);
+  assert.match(paymentModalSource, /startPolling\(record\.invoiceId, 0, record\.method\)/);
   assert.equal(/clearPendingPayment\(/.test(paymentModalSource), false);
   assert.ok(frontendRoot);
+});
+
+test('PaymentModal supports Check Status Now recovery, Retry-After backoff, terminal cleanup, and error focus', () => {
+  assert.match(paymentModalSource, /isRecoverablePending = status === 'error' && Boolean\(invoiceId\)/);
+  assert.match(paymentModalSource, /Check Status Now/);
+  assert.match(paymentModalSource, /aria-disabled=\{isCheckingStatus \|\| isSettlingMock\}/);
+  assert.match(paymentModalSource, /activeInvoiceRef\.current \|\| extractInvoiceId\(invoice\)/);
+  assert.match(paymentModalSource, /res\.status === 429/);
+  assert.match(paymentModalSource, /parseRetryAfterMs\(/);
+  assert.match(paymentModalSource, /retryAfterUntilRef\.current = Date\.now\(\) \+ nextDelayMs/);
+  assert.match(paymentModalSource, /schedulePoll\(invoiceId, getVisibilityResumeDelayMs\(retryAfterUntilRef\.current\)\)/);
+  assert.match(paymentModalSource, /finally \{\s*if \(abortRef\.current === controller\) \{\s*abortRef\.current = null;\s*\}\s*\}/);
+  assert.match(paymentModalSource, /shouldRetainPendingInvoice\(\{ httpStatus: res\.status \}\)/);
+  assert.match(paymentModalSource, /formatInvoiceStatusMessage\(s, activeMethodRef\.current\)/);
+  assert.match(paymentModalSource, /outcome === 'terminal'[\s\S]*?setInvoice\(null\)/);
+  assert.match(paymentModalSource, /ref=\{errorRef\} tabIndex=\{-1\} className="payment-error" role="alert"/);
+  assert.match(paymentModalSource, /errorRef\.current\?\.focus\(\)/);
+  // Live region must scope only to non-interactive pending status/hint text, never the Check Status Now button.
+  assert.doesNotMatch(paymentModalSource, /role="status"\s+aria-live="polite"\s+className="payment-status payment-pending"/);
+  assert.match(
+    paymentModalSource,
+    /className="payment-status payment-pending"[\s\S]*?<div role="status" aria-live="polite">[\s\S]*?pollHint[\s\S]*?<\/div>[\s\S]*?Check Status Now/
+  );
 });
 
 test('resolveSelectedPack preserves valid selection and falls back safely when packs change', () => {

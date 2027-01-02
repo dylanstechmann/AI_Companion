@@ -13,7 +13,7 @@ export const PENDING_PAYMENT_MAX_AGE_MS = 24 * 60 * 60 * 1000;
 export const PENDING_PAYMENT_MAX_FUTURE_SKEW_MS = 5 * 60 * 1000;
 export const INVOICE_ID_PATTERN = /^[A-Za-z0-9_-]{1,128}$/;
 
-const PAID_STATUSES = new Set(['paid', 'confirmed', 'complete', 'completed']);
+const PAID_STATUSES = new Set(['paid', 'confirmed', 'complete', 'completed', 'settled']);
 const TERMINAL_FAILURE_STATUSES = new Set([
   'failed',
   'expired',
@@ -21,6 +21,8 @@ const TERMINAL_FAILURE_STATUSES = new Set([
   'cancelled',
   'not_found',
   'error',
+  'invalid',
+  'voided',
 ]);
 const VALID_METHODS = new Set(['stripe', 'paypal', 'btcpay']);
 const INVOICE_ID_KEYS = ['session_id', 'order_id', 'invoice_id', 'id'];
@@ -48,6 +50,105 @@ export function extractInvoiceId(payload) {
  */
 export function isTerminalInvoiceHttpStatus(status) {
   return typeof status === 'number' && TERMINAL_INVOICE_HTTP_STATUSES.has(status);
+}
+
+/**
+ * Non-OK HTTP statuses that may recover on retry (auth refresh, timeout,
+ * rate limit, or transient 5xx). Definitive 4xx errors return false.
+ */
+export function isRecoverableInvoiceHttpStatus(status) {
+  return (
+    typeof status === 'number' &&
+    Number.isFinite(status) &&
+    status >= 400 &&
+    !TERMINAL_INVOICE_HTTP_STATUSES.has(status)
+  );
+}
+
+/**
+ * Decide whether a pending payment record should stay persisted in
+ * sessionStorage and remain manually re-checkable in the modal.
+ */
+export function shouldRetainPendingInvoice({ outcome, httpStatus, timedOut } = {}) {
+  if (timedOut === true) return true;
+  if (outcome === 'paid' || outcome === 'terminal') return false;
+  if (httpStatus !== undefined && httpStatus !== null) {
+    return isRecoverableInvoiceHttpStatus(httpStatus);
+  }
+  return true;
+}
+
+/**
+ * Parse an HTTP Retry-After header (delta-seconds or HTTP-date) into a
+ * bounded polling delay in milliseconds.
+ */
+export function parseRetryAfterMs(
+  headerValue,
+  fallbackMs = 4000,
+  maxMs = 60_000,
+  now = Date.now()
+) {
+  const safeFallback =
+    typeof fallbackMs === 'number' && Number.isFinite(fallbackMs) && fallbackMs > 0
+      ? fallbackMs
+      : 4000;
+  const safeMax =
+    typeof maxMs === 'number' && Number.isFinite(maxMs) && maxMs >= safeFallback
+      ? maxMs
+      : safeFallback;
+
+  if (headerValue === null || headerValue === undefined) return safeFallback;
+  const trimmed = String(headerValue).trim();
+  if (!trimmed) return safeFallback;
+
+  if (/^\d+(?:\.\d+)?$/.test(trimmed)) {
+    const ms = Math.ceil(Number(trimmed) * 1000);
+    if (!Number.isFinite(ms)) return safeFallback;
+    return Math.min(safeMax, Math.max(safeFallback, ms));
+  }
+
+  const parsedDateMs = Date.parse(trimmed);
+  if (Number.isFinite(parsedDateMs)) {
+    const deltaMs = parsedDateMs - now;
+    return Math.min(safeMax, Math.max(safeFallback, deltaMs));
+  }
+
+  return safeFallback;
+}
+
+/**
+ * Compute how long visibility-change resume must wait before polling again,
+ * preserving any active 429 Retry-After backoff window.
+ */
+export function getVisibilityResumeDelayMs(retryAfterUntilMs, now = Date.now()) {
+  if (typeof retryAfterUntilMs !== 'number' || !Number.isFinite(retryAfterUntilMs)) return 0;
+  return Math.max(0, retryAfterUntilMs - now);
+}
+
+/**
+ * Format distinct, actionable user-facing copy for terminal invoice statuses.
+ */
+export function formatInvoiceStatusMessage(status, method) {
+  const normalized = typeof status === 'string' ? status.trim().toLowerCase() : '';
+  const provider = typeof method === 'string' ? method.trim().toLowerCase() : '';
+
+  if (normalized === 'expired') {
+    if (provider === 'btcpay') {
+      return 'This invoice expired before payment settled. Start a new purchase to generate a new invoice.';
+    }
+    return 'This checkout session expired before payment completed. Start a new purchase to get a fresh link.';
+  }
+  if (normalized === 'failed' || normalized === 'error' || normalized === 'invalid') {
+    return 'Payment did not complete. No credits were added — check your payment provider or try again.';
+  }
+  if (normalized === 'canceled' || normalized === 'cancelled' || normalized === 'voided') {
+    return 'Payment was cancelled. You can choose a pack and try again whenever you are ready.';
+  }
+  if (normalized === 'not_found') {
+    return 'Could not find that payment invoice. Start a new purchase if you still need credits.';
+  }
+  const label = normalized ? normalized.replace(/_/g, ' ') : 'did not complete';
+  return `Payment ${label}. You can choose another pack or try again.`;
 }
 
 export function classifyInvoiceStatus(status) {

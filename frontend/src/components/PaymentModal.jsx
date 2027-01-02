@@ -4,9 +4,12 @@ import {
   classifyInvoiceStatus,
   clearPendingPaymentIfMatches,
   extractInvoiceId,
-  isTerminalInvoiceHttpStatus,
+  formatInvoiceStatusMessage,
+  getVisibilityResumeDelayMs,
+  parseRetryAfterMs,
   readPendingPayment,
   resolveSelectedPack,
+  shouldRetainPendingInvoice,
   writePendingPayment,
 } from '../utils/paymentSession.js';
 import useDialogFocus from '../hooks/useDialogFocus.js';
@@ -14,7 +17,9 @@ import { useState, useEffect, useRef, useCallback, useMemo } from 'react';
 import { X, Zap, Check, Loader, CreditCard, DollarSign } from 'lucide-react';
 
 const POLL_INTERVAL_MS = 4000;
+const MAX_POLL_BACKOFF_MS = 60_000;
 const MAX_POLL_ATTEMPTS = 150; // 10 minutes
+const TRANSIENT_ERROR_HINT_THRESHOLD = 3;
 
 const PACK_FEATURES = {
   starter: ['Credit/Debit, PayPal, BTC', 'No expiration'],
@@ -79,22 +84,38 @@ export default function PaymentModal({ onClose, userId }) {
   const [invoice, setInvoice] = useState(null);
   const [status, setStatus] = useState('idle'); // idle | pending | paid | error
   const [error, setError] = useState('');
+  const [pollHint, setPollHint] = useState('');
+  const [isCheckingStatus, setIsCheckingStatus] = useState(false);
   const [isSettlingMock, setIsSettlingMock] = useState(false);
 
   const modalRef = useRef(null);
   const successRef = useRef(null);
+  const errorRef = useRef(null);
   const packButtonRefs = useRef({});
   const focusTimerRef = useRef(null);
   const pollTimerRef = useRef(null);
   const abortRef = useRef(null);
   const activeInvoiceRef = useRef(null);
+  const activeMethodRef = useRef('stripe');
   const pollAttemptsRef = useRef(0);
+  const consecutiveErrorsRef = useRef(0);
+  const retryAfterUntilRef = useRef(0);
+  const prevStatusRef = useRef('idle');
   const mountedRef = useRef(true);
 
   useDialogFocus(modalRef, true, onClose);
 
   useEffect(() => {
+    const prev = prevStatusRef.current;
+    prevStatusRef.current = status;
     if (status === 'paid') successRef.current?.focus();
+    else if (
+      status === 'error' &&
+      prev !== 'error' &&
+      (!document.activeElement || document.activeElement === document.body)
+    ) {
+      errorRef.current?.focus();
+    }
   }, [status]);
 
   useEffect(() => () => {
@@ -106,6 +127,8 @@ export default function PaymentModal({ onClose, userId }) {
 
   const clearPolling = useCallback(() => {
     activeInvoiceRef.current = null;
+    consecutiveErrorsRef.current = 0;
+    retryAfterUntilRef.current = 0;
     if (pollTimerRef.current) {
       clearTimeout(pollTimerRef.current);
       pollTimerRef.current = null;
@@ -113,6 +136,9 @@ export default function PaymentModal({ onClose, userId }) {
     if (abortRef.current) {
       abortRef.current.abort();
       abortRef.current = null;
+    }
+    if (mountedRef.current) {
+      setIsCheckingStatus(false);
     }
   }, []);
 
@@ -176,8 +202,11 @@ export default function PaymentModal({ onClose, userId }) {
       if (pollAttemptsRef.current >= MAX_POLL_ATTEMPTS) {
         clearPolling();
         if (mountedRef.current) {
+          setPollHint('');
           setStatus('error');
-          setError('Payment verification timed out. If you completed payment, close and check your balance.');
+          setError(
+            'Payment verification timed out. If you completed payment, click Check Status Now or reopen this dialog to check again.'
+          );
         }
         return;
       }
@@ -185,6 +214,8 @@ export default function PaymentModal({ onClose, userId }) {
       pollAttemptsRef.current += 1;
       const controller = new AbortController();
       abortRef.current = controller;
+      setIsCheckingStatus(true);
+      let nextDelayMs = POLL_INTERVAL_MS;
 
       try {
         const res = await apiFetch(`/api/payments/invoice/${encodeURIComponent(invoiceId)}`, {
@@ -193,20 +224,39 @@ export default function PaymentModal({ onClose, userId }) {
         if (!mountedRef.current || activeInvoiceRef.current !== invoiceId) return;
 
         if (!res.ok) {
-          if (res.status >= 400 && res.status < 500) {
+          if (res.status === 429) {
+            nextDelayMs = parseRetryAfterMs(
+              res.headers?.get?.('retry-after'),
+              POLL_INTERVAL_MS,
+              MAX_POLL_BACKOFF_MS
+            );
+            retryAfterUntilRef.current = Date.now() + nextDelayMs;
+            const waitSeconds = Math.max(1, Math.ceil(nextDelayMs / 1000));
+            setPollHint(`Checking status too frequently — retrying automatically in ${waitSeconds}s.`);
+          } else if (res.status >= 400 && res.status < 500) {
             const detail = await readErrorDetail(res, 'Could not verify payment status');
             if (!mountedRef.current || activeInvoiceRef.current !== invoiceId) return;
-            if (isTerminalInvoiceHttpStatus(res.status)) {
+            if (!shouldRetainPendingInvoice({ httpStatus: res.status })) {
               clearPersistedPending(invoiceId);
+              setInvoice(null);
             }
             clearPolling();
             if (mountedRef.current) {
+              setPollHint('');
               setStatus('error');
               setError(detail);
             }
             return;
+          } else {
+            consecutiveErrorsRef.current += 1;
+            if (consecutiveErrorsRef.current >= TRANSIENT_ERROR_HINT_THRESHOLD) {
+              setPollHint('Having trouble reaching the server; still checking…');
+            }
           }
         } else {
+          consecutiveErrorsRef.current = 0;
+          retryAfterUntilRef.current = 0;
+          setPollHint('');
           const data = await res.json();
           if (!mountedRef.current || activeInvoiceRef.current !== invoiceId) return;
           const s = (data.status || '').toLowerCase();
@@ -221,30 +271,41 @@ export default function PaymentModal({ onClose, userId }) {
           if (outcome === 'terminal') {
             clearPolling();
             clearPersistedPending(invoiceId);
+            setInvoice(null);
             setStatus('error');
-            setError(`Payment ${s.replace('_', ' ')}. You can choose another pack or try again.`);
+            setError(formatInvoiceStatusMessage(s, activeMethodRef.current));
             return;
           }
         }
       } catch (err) {
         if (err.name === 'AbortError') return;
+        if (mountedRef.current && activeInvoiceRef.current === invoiceId) {
+          consecutiveErrorsRef.current += 1;
+          if (consecutiveErrorsRef.current >= TRANSIENT_ERROR_HINT_THRESHOLD) {
+            setPollHint('Having trouble reaching the server; still checking…');
+          }
+        }
       } finally {
         if (abortRef.current === controller) {
           abortRef.current = null;
         }
+        if (mountedRef.current) {
+          setIsCheckingStatus(false);
+        }
       }
 
       if (mountedRef.current && activeInvoiceRef.current === invoiceId && !document.hidden) {
-        pollTimerRef.current = setTimeout(runPoll, POLL_INTERVAL_MS);
+        pollTimerRef.current = setTimeout(runPoll, nextDelayMs);
       }
     };
 
     pollTimerRef.current = setTimeout(runPoll, delayMs);
   }, [clearPolling, clearPersistedPending, fetchBalance]);
 
-  const startPolling = useCallback((invoiceId, delayMs = POLL_INTERVAL_MS) => {
+  const startPolling = useCallback((invoiceId, delayMs = POLL_INTERVAL_MS, method = null) => {
     clearPolling();
     activeInvoiceRef.current = invoiceId;
+    if (method) activeMethodRef.current = method;
     pollAttemptsRef.current = 0;
     schedulePoll(invoiceId, delayMs);
   }, [clearPolling, schedulePoll]);
@@ -261,42 +322,32 @@ export default function PaymentModal({ onClose, userId }) {
     }
     if (record.method) {
       setPaymentMethod(record.method);
+      activeMethodRef.current = record.method;
     }
     setInvoice({
       invoice_id: record.invoiceId,
       checkout_url: record.checkoutUrl || undefined,
       mock: record.mock,
+      method: record.method || undefined,
     });
     setStatus('pending');
-    startPolling(record.invoiceId, 0);
+    startPolling(record.invoiceId, 0, record.method);
   }, [userId, knownPackIds, startPolling]);
 
-  // Resume polling immediately when the user returns from the external checkout tab
+  // Resume polling when the user returns from the external checkout tab,
+  // preserving any active 429 Retry-After backoff window.
   useEffect(() => {
     const onVisibilityChange = () => {
       const invoiceId = activeInvoiceRef.current;
       if (!document.hidden && invoiceId && !pollTimerRef.current && !abortRef.current) {
-        schedulePoll(invoiceId, 0);
+        schedulePoll(invoiceId, getVisibilityResumeDelayMs(retryAfterUntilRef.current));
       }
     };
     document.addEventListener('visibilitychange', onVisibilityChange);
     return () => document.removeEventListener('visibilitychange', onVisibilityChange);
   }, [schedulePoll]);
 
-  const handleCancelPending = useCallback(() => {
-    const pendingInvoiceId = activeInvoiceRef.current;
-    clearPolling();
-    clearPersistedPending(pendingInvoiceId);
-    setStatus('idle');
-    setInvoice(null);
-    setError('');
-  }, [clearPolling, clearPersistedPending]);
-
-  const handleBuyAnother = useCallback(() => {
-    clearPolling();
-    setStatus('idle');
-    setInvoice(null);
-    setError('');
+  const focusSelectedPackCard = useCallback(() => {
     if (focusTimerRef.current) {
       clearTimeout(focusTimerRef.current);
     }
@@ -308,7 +359,37 @@ export default function PaymentModal({ onClose, userId }) {
         Object.values(packButtonRefs.current).find(Boolean);
       target?.focus();
     }, 0);
-  }, [clearPolling, selectedPack]);
+  }, [selectedPack]);
+
+  const handleCancelPending = useCallback(() => {
+    const pendingInvoiceId = activeInvoiceRef.current || extractInvoiceId(invoice);
+    clearPolling();
+    clearPersistedPending(pendingInvoiceId);
+    setStatus('idle');
+    setInvoice(null);
+    setPollHint('');
+    setError('');
+    focusSelectedPackCard();
+  }, [clearPolling, clearPersistedPending, invoice, focusSelectedPackCard]);
+
+  const handleBuyAnother = useCallback(() => {
+    clearPolling();
+    setStatus('idle');
+    setInvoice(null);
+    setPollHint('');
+    setError('');
+    focusSelectedPackCard();
+  }, [clearPolling, focusSelectedPackCard]);
+
+  const handleCheckStatusNow = useCallback(() => {
+    const currentInvoiceId = activeInvoiceRef.current || extractInvoiceId(invoice);
+    if (!currentInvoiceId || isCheckingStatus || isSettlingMock) return;
+    retryAfterUntilRef.current = 0;
+    setError('');
+    setPollHint('');
+    setStatus('pending');
+    startPolling(currentInvoiceId, 0, invoice?.method || activeMethodRef.current || paymentMethod);
+  }, [invoice, isCheckingStatus, isSettlingMock, paymentMethod, startPolling]);
 
   const handlePurchase = async () => {
     if (focusTimerRef.current) {
@@ -322,6 +403,7 @@ export default function PaymentModal({ onClose, userId }) {
     }
 
     setError('');
+    setPollHint('');
     setStatus('pending');
     setInvoice(null);
     clearPolling();
@@ -365,7 +447,8 @@ export default function PaymentModal({ onClose, userId }) {
         data.mock === true || data.mode === 'mock' || String(nextInvoiceId).includes('-mock-')
       );
 
-      setInvoice(data);
+      setInvoice({ ...data, method: paymentMethod });
+      activeMethodRef.current = paymentMethod;
 
       if (checkoutUrl) {
         window.open(checkoutUrl, '_blank', 'noopener,noreferrer');
@@ -380,11 +463,15 @@ export default function PaymentModal({ onClose, userId }) {
         createdAt: Date.now(),
         userId,
       });
-      startPolling(nextInvoiceId);
+      startPolling(nextInvoiceId, POLL_INTERVAL_MS, paymentMethod);
     } catch (err) {
       if (err.name !== 'AbortError' && mountedRef.current) {
         setError(err.message || 'Purchase checkout failed');
         setStatus('error');
+      }
+    } finally {
+      if (abortRef.current === controller) {
+        abortRef.current = null;
       }
     }
   };
@@ -425,6 +512,7 @@ export default function PaymentModal({ onClose, userId }) {
   };
 
   const isPending = status === 'pending';
+  const isRecoverablePending = status === 'error' && Boolean(invoiceId);
 
   return (
     <div className="payment-modal-overlay" onClick={onClose}>
@@ -464,7 +552,7 @@ export default function PaymentModal({ onClose, userId }) {
           </strong>
         </div>
 
-        {error && <div className="payment-error" role="alert">{error}</div>}
+        {error && <div ref={errorRef} tabIndex={-1} className="payment-error" role="alert">{error}</div>}
 
         <div className="payment-plans">
           {packs.map((pack) => (
@@ -594,16 +682,21 @@ export default function PaymentModal({ onClose, userId }) {
           )}
         </button>
 
-        {isPending && invoice && (
+        {(isPending || isRecoverablePending) && invoice && (
           <div
-            role="status"
-            aria-live="polite"
             className="payment-status payment-pending"
             style={{ marginTop: '10px', padding: '10px', background: 'var(--bg-glass-hover)', border: '1px solid var(--border-glass)', borderRadius: 'var(--radius-md)' }}
           >
-            <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
-              <Loader size={16} className="spin" />
-              <strong>Payment Pending...</strong>
+            <div role="status" aria-live="polite">
+              <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+                {isPending && <Loader size={16} className="spin" aria-hidden="true" />}
+                <strong>{isPending ? 'Payment Pending...' : 'Pending Payment — Re-check Available'}</strong>
+              </div>
+              {pollHint && isPending && (
+                <p style={{ fontSize: '12px', margin: '5px 0 0 0', color: 'var(--warning)' }}>
+                  {pollHint}
+                </p>
+              )}
             </div>
             <p style={{ fontSize: '12px', margin: '5px 0 0 0', color: 'var(--text-secondary)' }}>
               Order/Invoice ID: {invoiceId}
@@ -619,6 +712,18 @@ export default function PaymentModal({ onClose, userId }) {
               </a>
             )}
             <div style={{ display: 'flex', gap: '8px', marginTop: '10px', flexWrap: 'wrap' }}>
+              <button
+                type="button"
+                className="btn btn-ghost"
+                onClick={handleCheckStatusNow}
+                aria-disabled={isCheckingStatus || isSettlingMock}
+                style={{
+                  flex: 1,
+                  ...(isCheckingStatus || isSettlingMock ? { opacity: 0.6, cursor: 'not-allowed' } : null),
+                }}
+              >
+                {isCheckingStatus ? 'Checking…' : 'Check Status Now'}
+              </button>
               {isMockInvoice && (
                 <button
                   type="button"
