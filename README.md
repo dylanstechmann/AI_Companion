@@ -130,7 +130,7 @@ The development backend exposes Swagger UI at `http://localhost:8000/docs` (use 
 
 | Group | Key Endpoints | Notes |
 |---|---|---|
-| **System** | `GET /api/health`, `GET/PUT /api/config` | Public health probes SQLite + ChromaDB; `degraded`/`busy` Chroma recall returns 200 with `chromadb_status`, while SQLite or Chroma `error` returns 503. `PUT /api/config` updates `STT_MODE` in memory until backend restart |
+| **System** | `GET /api/health`, `GET/PUT /api/config` | Public health (`Cache-Control: no-store`, parallel single-flight probes) checks SQLite + ChromaDB and reports `memory_recall_available`; `degraded`/`busy`/`uninitialised` Chroma returns 200 with `chromadb_status`, while SQLite or Chroma `error` returns 503. `StatusBar` and `SettingsPanel` surface live storage/memory health with manual refresh. `PUT /api/config` updates `STT_MODE` in memory until backend restart |
 | **Auth** | `GET /api/auth/options`, `POST /api/auth/{register,login,refresh,demo}`, `GET /api/auth/me` | Sliding-window per-IP (`/64` for IPv6) + per-account login rate limiting |
 | **Characters** | `GET/POST /api/characters`, `PUT/DELETE /api/characters/{id}`, `GET/DELETE /api/characters/{id}/relationship`, `POST /api/characters/{id}/generate-{avatar,3d-avatar}` | Seeds 3 default characters (Greg, Tiffany, Friendly AI); opt-in Companion Mode affection per account |
 | **Chat & Uploads** | `GET /api/characters/{id}/messages`, `POST /api/chat`, `POST /api/chat/image`, `GET /api/uploads/{filename}`, `GET /api/chat/pdfs/{pdf_id}` | JSON SSE by default with `[DONE]`; `stream_format=legacy` opts into newline-safe raw text without typed events or a sentinel (literal `[DONE]` text is JSON-escaped). History defaults to newest-window `limit`/`offset`; `order=legacy` opts into oldest-first pagination |
@@ -299,11 +299,11 @@ AI_Companion/
 │   │   ├── App.jsx
 │   │   ├── api.js              # Session storage + single-flight token refresh client
 │   │   ├── pwaNavigation.js    # Workbox navigation matchers & 5xx fallback hook
-│   │   ├── utils/              # Shared SSE stream reader, chat & report markdown, paymentSession, voice/audio, codePanel, checkout URL utils
+│   │   ├── utils/              # Shared SSE stream reader, chat & report markdown, paymentSession, healthStatus, voice/audio, codePanel, checkout URL utils
 │   │   ├── index.css           # Dark glassmorphic design system
-│   │   ├── hooks/              # useSSE, useBackgroundAudio, useAvatarAudio, useSentiment, useDialogFocus, usePrefersReducedMotion
+│   │   ├── hooks/              # useSSE, useBackgroundAudio, useAvatarAudio, useSentiment, useDialogFocus, usePrefersReducedMotion, useHealthStatus
 │   │   └── components/         # ChatArea, VoiceRecorder, HumanAvatar3D, modals/panels
-│   └── tests/                  # node:test suite (agentPanel, api, avatarModel, avatarMotion, codePanel, companion, createCharacter, paymentSession, pwa, reportMarkdown, researchPolling, speechStream, sse_and_ui, stage)
+│   └── tests/                  # node:test suite (agentPanel, api, avatarModel, avatarMotion, codePanel, companion, createCharacter, healthStatus, paymentSession, pwa, reportMarkdown, researchPolling, speechStream, sse_and_ui, stage)
 ├── docs/                       # Architecture, auth, coding standards, iOS Action Button
 ├── Caddyfile                   # Production reverse proxy with TLS, CSP & stdout logging
 ├── docker-compose.yml          # Local development Compose (127.0.0.1 ports)

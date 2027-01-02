@@ -45,7 +45,7 @@ Caddy (Prod TLS + CSP, ports 80/443)
                       │               ChatPdfDownload, Sidebar, SettingsPanel, ResearchPanel, AgentPanel,
                       │               SkillsPanel, BrowserView, Modals
                       └── Hooks/API:  apiFetch (tab-scoped sessionStorage + single-flight refresh),
-                                      useSSE, useBackgroundAudio, useAvatarAudio, useSentiment, useDialogFocus, usePrefersReducedMotion
+                                      useSSE, useBackgroundAudio, useAvatarAudio, useSentiment, useDialogFocus, usePrefersReducedMotion, useHealthStatus
 ```
 
 ## Default Characters

@@ -81,10 +81,10 @@ AI_Companion/
     │   ├── App.jsx                   # Root layout, auth state, character & panel state
     │   ├── api.js                    # Tab-scoped sessionStorage & single-flight refresh client
     │   ├── pwaNavigation.js          # Workbox navigation matcher & 5xx fallback hook
-    │   ├── utils/                    # SSE stream reader, markdown/PDF, companion, avatar motion, Stage captions, streamed speech/barge-in, voiceSettings, audioPlayback, paymentSession, codePanel utils
+    │   ├── utils/                    # SSE stream reader, markdown/PDF, companion, avatar motion, Stage captions, streamed speech/barge-in, voiceSettings, audioPlayback, paymentSession, codePanel, healthStatus utils
     │   ├── components/               # UI components & accessible modals/drawers
-    │   └── hooks/                    # useSSE, useBackgroundAudio, useAvatarAudio, useSentiment, useDialogFocus, usePrefersReducedMotion
-    └── tests/                        # node:test suite (agentPanel, api, avatarModel, avatarMotion, codePanel, companion, createCharacter, paymentSession, pwa, reportMarkdown, researchPolling, speechStream, sse_and_ui, stage)
+    │   └── hooks/                    # useSSE, useBackgroundAudio, useAvatarAudio, useSentiment, useDialogFocus, usePrefersReducedMotion, useHealthStatus
+    └── tests/                        # node:test suite (agentPanel, api, avatarModel, avatarMotion, codePanel, companion, createCharacter, healthStatus, paymentSession, pwa, reportMarkdown, researchPolling, speechStream, sse_and_ui, stage)
 ```
 
 ## Key Data Flows
@@ -114,3 +114,7 @@ AI_Companion/
 - `require_api_user` protects all `/api/*` routes except explicit public endpoints in `PUBLIC_ENDPOINTS`.
 - `POST /api/auth/refresh` preserves `HTTPException` (`401`) for invalid/expired tokens while surfacing unexpected backend errors as HTTP `500` so `api.js` retains the tab session across transient outages.
 - `PaymentService` verifies Stripe and BTCPay webhooks via HMAC signatures (fail-closed when secrets are unset), binds PayPal order capture and invoice reads to `payment["user_id"] == user["id"]`, performs live read-through reconciliation on `GET /api/payments/invoice/{invoice_id}` for pending Stripe Checkout Sessions, PayPal orders (auto-capturing on `APPROVED`), and BTCPay invoices (with a 2s per-invoice upstream cooldown and 30 req/60s per-user rate limit), and uses single-transaction `database.claim_and_credit_payment()` / `fail_payment()` transitions so credits are minted atomically at most once. `PaymentModal.jsx` and `utils/paymentSession.js` persist pending invoices per user in tab `sessionStorage`, resume immediate polling on tab visibility or modal reopen, back off on `429 Retry-After`, and expose manual **Check Status Now** recovery after timeouts or transient errors without auto-reopening checkout.
+
+### System Health & Recall Visibility Flow
+- `GET /api/health` is public (`Cache-Control: no-store`), runs bounded SQLite and ChromaDB probes in parallel with single-flight in-flight coalescing (`asyncio.shield`), returns HTTP `200` with `memory_recall_available` when SQLite is healthy and ChromaDB is `ok`/`busy`/`degraded`/`uninitialised`, and returns HTTP `503` when SQLite or ChromaDB reports `error`.
+- `App.jsx` owns a single `useHealthStatus` hook (normalized via `utils/healthStatus.js`) that parses JSON on both `200` and `503`, pauses while hidden or offline, backs off exponentially when unreachable, resets backoff on `online`, and feeds both the clickable `StatusBar` indicator and the `SettingsPanel` System Health readout (SQLite + ChromaDB badges and manual **Refresh Status**).
