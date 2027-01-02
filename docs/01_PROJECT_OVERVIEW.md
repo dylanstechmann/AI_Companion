@@ -13,7 +13,7 @@ A self-hosted AI companion platform for trusted operators featuring:
 - Multi-agent orchestration & persistent Deep Research jobs/reports (`ResearchPanel`)
 - Dynamic Python skills loader (plus optional `video_clip` example skill) and SSRF-guarded Playwright browser automation
 - Articulated 3D Ready Player Me / Three.js avatars with audio-reactive lip-sync, skeletal motion/gestures, and sentiment states
-- User authentication (JWT), credit-pack billing facades (Stripe, PayPal, BTCPay), and Web Push (VAPID)
+- User authentication (JWT), credit-pack billing facades (Stripe, PayPal, BTCPay) with signed webhooks and live invoice reconciliation, and Web Push (VAPID)
 - Installable PWA with offline recovery and iOS Action Button shortcut (`/?mode=voice`)
 
 ## Tech Stack

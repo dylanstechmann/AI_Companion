@@ -137,7 +137,7 @@ The development backend exposes Swagger UI at `http://localhost:8000/docs` (use 
 | **Media** | `POST /api/stt`, `POST /api/tts` | Separate `STT_API_KEY` and `TTS_API_KEY` (no cross-vendor fallback) |
 | **Tools & Memory** | `POST /api/code/execute`, `POST /api/code/execute/stream`, `POST /api/agent/research`, `GET /api/agent/research`, `GET /api/agent/research/{job_id}`, `GET /api/agent/research/{job_id}/pdf`, `DELETE /api/agent/research/{job_id}`, `POST /api/memory/search` | Subprocess sandbox + ChromaDB vector search; see [Deep research](#deep-research) |
 | **Agents, Skills, Browser** | `POST /api/agents/orchestrate`, `GET/POST/DELETE /api/skills*`, `POST /api/browser/*` | SSRF-guarded browser & web tools |
-| **Payments** | `GET /api/payments/{credit-packs,balance,history,usage,invoice/{id}}`, Stripe / PayPal / BTCPay routes, `POST /api/payments/mock/settle` | Signed webhooks, atomic single-claim settlement; deprecated non-empty `redirect_url` is rejected (400), and checkout returns to `APP_BASE_URL` |
+| **Payments** | `GET /api/payments/{credit-packs,balance,history,usage,invoice/{id}}`, Stripe / PayPal / BTCPay routes, `POST /api/payments/mock/settle` | Signed webhooks, owner-bound live read-through invoice reconciliation (Stripe, PayPal, BTCPay) on `/invoice/{id}` with atomic single-claim settlement; deprecated non-empty `redirect_url` is rejected (400), and checkout returns to `APP_BASE_URL` |
 | **Notifications** | `GET /api/notifications/vapid-public-key`, `POST /api/notifications/{subscribe,test}` | Real Web Push via `pywebpush` when VAPID keys are configured |
 
 ### Companion mode & character personas
