@@ -81,10 +81,10 @@ AI_Companion/
     │   ├── App.jsx                   # Root layout, auth state, character & panel state
     │   ├── api.js                    # Tab-scoped sessionStorage & single-flight refresh client
     │   ├── pwaNavigation.js          # Workbox navigation matcher & 5xx fallback hook
-    │   ├── utils/                    # SSE stream reader, markdown/PDF, companion, avatar motion, Stage captions, streamed speech/barge-in, voiceSettings, audioPlayback, paymentSession, codePanel, healthStatus utils
-    │   ├── components/               # UI components & accessible modals/drawers
+    │   ├── utils/                    # SSE stream reader, markdown/PDF, companion, avatarUrl, avatar motion, lazyChunk, Stage captions, streamed speech/barge-in, voiceSettings, audioPlayback, paymentSession, codePanel, healthStatus utils
+    │   ├── components/               # UI components, LazyLoadBoundary, HumanAvatar3D (+ lazy Avatar3DScene) & lazy accessible modals/drawers
     │   └── hooks/                    # useSSE, useBackgroundAudio, useAvatarAudio, useSentiment, useDialogFocus, usePrefersReducedMotion, useHealthStatus
-    └── tests/                        # node:test suite (agentPanel, api, avatarModel, avatarMotion, codePanel, companion, createCharacter, healthStatus, paymentSession, pwa, reportMarkdown, researchPolling, speechStream, sse_and_ui, stage)
+    └── tests/                        # node:test suite (agentPanel, api, avatarModel, avatarMotion, codePanel, companion, createCharacter, healthStatus, lazyChunk, paymentSession, pwa, reportMarkdown, researchPolling, speechStream, sse_and_ui, stage)
 ```
 
 ## Key Data Flows
@@ -100,7 +100,7 @@ AI_Companion/
 
 ### Agent Orchestration Flow
 1. `POST /api/agents/orchestrate` plans tasks, runs the agents, merges their results, and streams each step as a JSON event.
-2. `generate_pdf` stages bytes on the agent, as in chat. Runs are not stored, so `task_completed` carries them as base64 in `pdfs`. `AgentPanel.jsx` stays mounted while hidden (closing or switching panels only hides it), so closing or switching panels does not cancel the stream or discard local results/PDFs; explicit Cancel aborts the stream and marks unfinished tasks failed. Results remain unstored and do not survive page reload or logout.
+2. `generate_pdf` stages bytes on the agent, as in chat. Runs are not stored, so `task_completed` carries them as base64 in `pdfs`. `AgentPanel.jsx` is lazy-loaded on first open (`hasOpenedAgents`) and then stays mounted while hidden (closing or switching panels only hides it), so closing or switching panels does not cancel the stream or discard local results/PDFs; explicit Cancel aborts the stream and marks unfinished tasks failed. Results remain unstored and do not survive page reload or logout.
 
 ### Deep Research Flow
 1. `POST /api/agent/research` reserves credits, records a `research_jobs` row with their cost, and returns its `job_id`.
@@ -118,3 +118,4 @@ AI_Companion/
 ### System Health & Recall Visibility Flow
 - `GET /api/health` is public (`Cache-Control: no-store`), runs bounded SQLite and ChromaDB probes in parallel with single-flight in-flight coalescing (`asyncio.shield`), returns HTTP `200` with `memory_recall_available` when SQLite is healthy and ChromaDB is `ok`/`busy`/`degraded`/`uninitialised`, and returns HTTP `503` when SQLite or ChromaDB reports `error`.
 - `App.jsx` owns a single `useHealthStatus` hook (normalized via `utils/healthStatus.js`) that parses JSON on both `200` and `503`, pauses while hidden or offline, backs off exponentially when unreachable, resets backoff on `online`, and feeds both the clickable `StatusBar` indicator and the `SettingsPanel` System Health readout (SQLite + ChromaDB badges and manual **Refresh Status**).
+- `vite.config.js` splits long-lived vendor bundles via `utils/lazyChunk.js` (`vendor-react` eager; `vendor-three` and `vendor-r3f` async-only and excluded from Workbox SW precache), while `Avatar3DScene`, `CodePanel`, and secondary modals/drawers lazy-load behind `LazyLoadBoundary` with retryable chunk recovery.

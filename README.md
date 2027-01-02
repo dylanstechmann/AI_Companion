@@ -299,11 +299,11 @@ AI_Companion/
 │   │   ├── App.jsx
 │   │   ├── api.js              # Session storage + single-flight token refresh client
 │   │   ├── pwaNavigation.js    # Workbox navigation matchers & 5xx fallback hook
-│   │   ├── utils/              # Shared SSE stream reader, chat & report markdown, paymentSession, healthStatus, voice/audio, codePanel, checkout URL utils
+│   │   ├── utils/              # Shared SSE stream reader, chat & report markdown, avatarUrl, lazyChunk, paymentSession, healthStatus, voice/audio, codePanel, checkout URL utils
 │   │   ├── index.css           # Dark glassmorphic design system
 │   │   ├── hooks/              # useSSE, useBackgroundAudio, useAvatarAudio, useSentiment, useDialogFocus, usePrefersReducedMotion, useHealthStatus
-│   │   └── components/         # ChatArea, VoiceRecorder, HumanAvatar3D, modals/panels
-│   └── tests/                  # node:test suite (agentPanel, api, avatarModel, avatarMotion, codePanel, companion, createCharacter, healthStatus, paymentSession, pwa, reportMarkdown, researchPolling, speechStream, sse_and_ui, stage)
+│   │   └── components/         # ChatArea, VoiceRecorder, HumanAvatar3D (+ lazy Avatar3DScene), LazyLoadBoundary, lazy modals/panels
+│   └── tests/                  # node:test suite (agentPanel, api, avatarModel, avatarMotion, codePanel, companion, createCharacter, healthStatus, lazyChunk, paymentSession, pwa, reportMarkdown, researchPolling, speechStream, sse_and_ui, stage)
 ├── docs/                       # Architecture, auth, coding standards, iOS Action Button
 ├── Caddyfile                   # Production reverse proxy with TLS, CSP & stdout logging
 ├── docker-compose.yml          # Local development Compose (127.0.0.1 ports)
